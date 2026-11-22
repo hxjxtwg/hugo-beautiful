@@ -186,6 +186,8 @@ import re
 import subprocess
 import random
 import socket
+# 👇 新增这一行：强制全局网络超时，任何请求只要卡住超过30秒，直接强行掐断，绝不许死锁等待！
+socket.setdefaulttimeout(30.0)
 import sqlite3
 import shutil
 from urllib import parse
@@ -559,7 +561,7 @@ def generate_smart_name(original_filename, sub_path):
             
     tag_str = "." + ".".join(tags) if tags else ""
 
-    if any(k in sub_path for k in ["电影", "movie", "演唱会", "纪录片"]):
+    if any(k in sub_path for k in ["电影", "movie", "演唱会"]):
         part_match = re.search(r'(?i)(part\d+|cd\d+)', original_filename)
         part_str = f".{part_match.group(1).lower()}" if part_match else ""
         year_part = f".{year_str}" if year_str else ""
@@ -1913,15 +1915,14 @@ def scan_local_dropbox(specific_dir=None):
             
             if record:
                 db_mtime, db_size, strm_dir, strm_name = record
-                if db_mtime == mtime and db_size == size:
-                    if strm_dir and strm_name:
-                        strm_full_path = os.path.join(strm_dir, strm_name)
-                        if os.path.exists(strm_full_path):
-                            continue  
-                        else:
-                            logger.info(f"♻️ [自动重置] 雷达发现目标 STRM 已被物理删除，无视旧记忆，准备重新生成: {filename}")
+                if db_mtime == mtime and db_size == size and strm_dir and strm_name:
+                    strm_full_path = os.path.join(strm_dir, strm_name)
+                    if os.path.exists(strm_full_path):
+                        continue
+                    else:
+                        logger.info(f"♻️ [自动重置] 雷达发现目标 STRM 已被物理删除，无视旧记忆，准备重新生成: {filename}")
                 else:
-                    continue 
+                    logger.info(f"♻️ [自动重置] 发现源文件变动或旧记录残缺，准备重新生成: {filename}")
 
             logger.info(f"📥 [投递箱] 雷达锁定新目标: {file_path}")            
 
@@ -2078,22 +2079,26 @@ def main_control_loop(client_obj):
         logger.info("==========================================")
         logger.info("🛸 [系统] 定时唤醒：引擎升空，接管侦测作业...")
 
-        if settings.get("auto_check_subs", True):
-            check_subscriptions(client_obj)
-        if settings.get("auto_scan_cas", False):
-            process_cas_via_olist_api()
+        # 💥 加上强力护盾，确保就算扫描中途炸了，也绝对能执行最后的“重新预约起飞”！
+        try:
+            if settings.get("auto_check_subs", True):
+                check_subscriptions(client_obj)
+            if settings.get("auto_scan_cas", False):
+                process_cas_via_olist_api()
+                
+            if settings.get("auto_scan_local", True):
+                scan_local_dropbox()
+                scan_139_library()
             
-        if settings.get("auto_scan_local", True):
-            scan_local_dropbox()
-            scan_139_library()
-        
-        process_139_pipeline()
-
-        wait_min = random.randint(25, 45)
-        logger.info(f"🛌 [系统] 航线巡逻结束。进入节电待机，距下次起飞还有 {wait_min} 分钟...")
-        logger.info("==========================================")
-        schedule.clear('patrol')
-        schedule.every(wait_min).minutes.do(scheduled_task).tag('patrol')
+            process_139_pipeline()
+        except Exception as e:
+            logger.error(f"❌ [巡逻队] 航线执行期间遭遇严重气流(崩溃)，已强行拦截: {e}")
+        finally:
+            wait_min = random.randint(25, 45)
+            logger.info(f"🛌 [系统] 航线巡逻结束。进入节电待机，距下次起飞还有 {wait_min} 分钟...")
+            logger.info("==========================================")
+            schedule.clear('patrol')
+            schedule.every(wait_min).minutes.do(scheduled_task).tag('patrol')
 
     scheduled_task()
     schedule.every(6).hours.do(auto_relogin, client_obj)
@@ -2128,7 +2133,12 @@ def main_control_loop(client_obj):
     threading.Thread(target=cookie_monitor, daemon=True).start()
 
     while True:
-        schedule.run_pending()
+        # 💥 将调度器单独包裹，防止其崩溃拖死整个 TG 机器人
+        try:
+            schedule.run_pending()
+        except Exception as e:
+            logger.error(f"❌ [调度器] 核心调度器发生异常，已强制拦截: {e}")
+            
         try:
             url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/getUpdates?offset={offset}&timeout=10"
             res = requests.get(url, timeout=15, proxies=LOCAL_PROXIES).json()

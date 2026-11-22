@@ -121,6 +121,15 @@ def format_size(size_in_bytes):
 def truncate_url(url):
     return url[:80] + '...[已折叠]' if url and len(url) > 80 else url
 
+def clean_show_name(raw_name):
+    if not raw_name: return "未知剧集"
+    # 1. 遇到年份(兼容中英文括号/方括号)，一刀斩断后面所有内容(含版本标签、[tmdbid-xxx]等)
+    name = re.split(r'\s*[\(（\[\{](?:19\d{2}|20\d{2})[\)）\]\}]', str(raw_name))[0]
+    # 2. 兜底清理无年份时的常见画质标签（严格双边界 \b，绝不再误切出残余字母）
+    name = re.sub(r'(?i)\b(HDRVivid|HDR10\+|HDR10|HFR|HQ|IQ|HDR|SDR|DV|DoVi|HDV|4K|2160p|1080p|720p)\b', '', name)
+    name = re.sub(r'[《》]', '', name).strip()
+    return name or "未知剧集"
+    
 # ==========================================
 # 🧩 终极 CAS 解析引擎 (严谨防错版：囊括所有老文件变体)
 # ==========================================
@@ -245,6 +254,7 @@ app_main = Flask('cas_server_5000')
 app_302 = Flask('nginx_302_5001')
 
 upload_cache = {}
+active_cleanup_tasks = set()  # 👈 新增：记录正在倒计时的清理任务，防重复开线程
 native_link_cache = {}
 iso_meta_cache = {}     
 iso_scan_locks = {}     
@@ -281,11 +291,13 @@ def dispatch_log(log_entry):
         "开始调度]",
         "版权拦截]",
         "凭证失效]",
+        "凭证更新]",
         "遭遇拦截]",
         "重试依然失败]",
         "[获取底层]",
         "嗅探完成]",
         "嗅探警告]",
+        "[跳过探测]",
         "[虚空造物]",
         "[云盘容灾]",
         "[阵亡警报]",
@@ -1836,64 +1848,84 @@ def delayed_delete_openlist_file(host, token, dir_path, file_name, delay=120):
     except: pass
 
 def cleanup_worker(name, f_md5, fam_id, fold_id, session_key):
-    with cache_lock:
-        if f_md5 not in upload_cache: return
-        expire_time = upload_cache[f_md5]['expire']
-        
-    expire_str = time.strftime("%H:%M:%S", time.localtime(expire_time))
-    logger.info(f"[清理预约] 🕰️ 家庭云：预定于 {expire_str} 执行【{name}】清理任务。")
-    
-    while True:
+    try:
         with cache_lock:
             if f_md5 not in upload_cache: return
             expire_time = upload_cache[f_md5]['expire']
             
-        now = time.time()
-        if now >= expire_time: break
-        sleep_time = expire_time - now
-        if sleep_time > 0: time.sleep(sleep_time + 1)
+        expire_str = time.strftime("%H:%M:%S", time.localtime(expire_time))
+        logger.info(f"[清理预约] 🕰️ 家庭云：预定于 {expire_str} 执行【{name}】清理任务。")
+        
+        while True:
+            with cache_lock:
+                if f_md5 not in upload_cache: return
+                expire_time = upload_cache[f_md5]['expire']
+                
+            now = time.time()
+            if now >= expire_time: break
+            sleep_time = expire_time - now
+            if sleep_time > 0: time.sleep(sleep_time + 1)
 
-    try:
-        items = family_client.get_family_items(fam_id, fold_id, session_key)
-        real_fid = next((i['fileId'] for i in items if f_md5 in i['fileName'] or i['fileName'] == name), None)
-        
-        if real_fid and family_client.delete_item(fam_id, real_fid, session_key):
-            logger.info(f"[移入纸篓] 🗑️ 家庭云：【{name}】已成功移入回收站。")
-            time.sleep(2) 
-            if family_client.empty_family_recycle(fam_id, session_key):
-                logger.info(f"[空间释放] ♻️ 家庭云：回收站已清空，物理空间真实释放！")
-    except: pass
-        
-    with cache_lock:
-        if f_md5 in upload_cache: del upload_cache[f_md5]
+        try:
+            items = family_client.get_family_items(fam_id, fold_id, session_key)
+            real_fid = next((i['fileId'] for i in items if f_md5 in i['fileName'] or i['fileName'] == name), None)
+            
+            if real_fid and family_client.delete_item(fam_id, real_fid, session_key):
+                logger.info(f"[移入纸篓] 🗑️ 家庭云：【{name}】已成功移入回收站。")
+                time.sleep(2) 
+                if family_client.empty_family_recycle(fam_id, session_key):
+                    logger.info(f"[空间释放] ♻️ 家庭云：回收站已清空，物理空间真实释放！")
+        except: pass
+            
+        with cache_lock:
+            if f_md5 in upload_cache: del upload_cache[f_md5]
+    finally:
+        with cache_lock:
+            active_cleanup_tasks.discard(('family', f_md5))
 
 def personal_cleanup_worker(file_id, session_key, cookie, f_md5):
-    with cache_lock:
-        if f_md5 not in upload_cache: return
-        expire_time = upload_cache[f_md5]['expire']
-    
-    expire_str = time.strftime("%H:%M:%S", time.localtime(expire_time))
-    logger.info(f"[清理预约] 🕰️ 个人云：预定于 {expire_str} 执行文件销毁任务。")
-    
-    while True:
+    try:
         with cache_lock:
             if f_md5 not in upload_cache: return
             expire_time = upload_cache[f_md5]['expire']
-        now = time.time()
-        if now >= expire_time: break
-        sleep_time = expire_time - now
-        if sleep_time > 0: time.sleep(sleep_time + 1)
         
-    try:
-        if personal_client.delete_item(file_id, cookie):
-            logger.info(f"[移入纸篓] 🗑️ 个人云：文件已成功移入回收站。")
-            time.sleep(2)
-            if personal_client.empty_personal_recycle(session_key, cookie): 
-                logger.info(f"[空间释放] ♻️ 个人云：回收站已清空，物理空间真实释放！")
-    except: pass
-    
+        expire_str = time.strftime("%H:%M:%S", time.localtime(expire_time))
+        logger.info(f"[清理预约] 🕰️ 个人云：预定于 {expire_str} 执行文件销毁任务。")
+        
+        while True:
+            with cache_lock:
+                if f_md5 not in upload_cache: return
+                expire_time = upload_cache[f_md5]['expire']
+            now = time.time()
+            if now >= expire_time: break
+            sleep_time = expire_time - now
+            if sleep_time > 0: time.sleep(sleep_time + 1)
+            
+        try:
+            if personal_client.delete_item(file_id, cookie):
+                logger.info(f"[移入纸篓] 🗑️ 个人云：文件已成功移入回收站。")
+                time.sleep(2)
+                if personal_client.empty_personal_recycle(session_key, cookie): 
+                    logger.info(f"[空间释放] ♻️ 个人云：回收站已清空，物理空间真实释放！")
+        except: pass
+        
+        with cache_lock:
+            if f_md5 in upload_cache: del upload_cache[f_md5]
+    finally:
+        with cache_lock:
+            active_cleanup_tasks.discard(('personal', f_md5))
+
+def start_cleanup_once(c_type, f_md5, real_fid, safe_name, fam_id, fam_fd, target_sk, target_cookie):
+    """防重复启动清理线程：同一通道+同一文件仅允许存在一个倒计时线程"""
+    cleanup_key = (c_type, f_md5)
     with cache_lock:
-        if f_md5 in upload_cache: del upload_cache[f_md5]
+        if cleanup_key in active_cleanup_tasks:
+            return
+        active_cleanup_tasks.add(cleanup_key)
+    if c_type == 'personal':
+        threading.Thread(target=personal_cleanup_worker, args=(real_fid, target_sk, target_cookie, f_md5), daemon=True).start()
+    else:
+        threading.Thread(target=cleanup_worker, args=(safe_name, f_md5, fam_id, fam_fd, target_sk), daemon=True).start()
 
 @app_main.route('/smart_proxy/<path:filename>', methods=['GET', 'HEAD'])
 @app_302.route('/smart_proxy/<path:filename>', methods=['GET', 'HEAD'])
@@ -1927,7 +1959,14 @@ def smart_proxy(filename=""):
     req_start = max(0, min(req_start, ts_total_size - 1))
     req_end = max(req_start, min(req_end, ts_total_size - 1))
     content_len = req_end - req_start + 1
-
+    resp_headers = {
+        'Content-Type': content_type,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': f'bytes {req_start}-{req_end}/{ts_total_size}',
+        'Content-Length': str(content_len),
+    }
+    if request.method == 'HEAD':
+        return Response(b'', status=status_code, headers=resp_headers)
     if is_m2ts:
         aligned_req_start = (req_start // 188) * 188
         packet_start_idx = aligned_req_start // 188
@@ -1990,12 +2029,6 @@ def smart_proxy(filename=""):
                     yield chunk
                 if bytes_sent >= content_len: break
 
-    resp_headers = {
-        'Content-Type': content_type,
-        'Accept-Ranges': 'bytes',
-        'Content-Range': f'bytes {req_start}-{req_end}/{ts_total_size}',
-        'Content-Length': str(content_len),
-    }
     return Response(generate(), status=status_code, headers=resp_headers)
 
 @app_main.route('/play', methods=['GET', 'HEAD'])
@@ -2024,8 +2057,10 @@ def play():
         if match:
             end_byte = int(match.group(1))
             if 1 < end_byte < 2 * 1024 * 1024:
-                logger.warning(f"[防刷拦截] 拒绝极小预读嗅探 (Range: {range_header})，保护云盘！")
-                return "Sniff Blocked", 403
+                # 放行 VidHub 自身的头部探测，避免触发 403 导致反复重试拖慢起播
+                if 'vidhub' not in client_ua.lower():
+                    logger.warning(f"[防刷拦截] 拒绝极小预读嗅探 (Range: {range_header} | UA: {client_ua[:40]})")
+                    return "Sniff Blocked", 403
 
     # ==========================================
     # ⚡ 模式 B：189 原生虚空直连解析
@@ -2353,50 +2388,84 @@ def play():
             name = j.get('name') or j.get('fileName')
             base_safe_name = "".join(x for x in name if x not in r'\/:*?"<>|')
             
-            if show_name_from_url: 
-                clean_show = re.sub(r'\s*\(\d{4}\)', '', show_name_from_url)
-                show_identifier = re.sub(r'(?i)\s*(HFR|HQ|IQ|HDR|SDR|DV|4K|1080p|720p)\b', '', clean_show).strip()
-            else:
-                clean_show = re.split(r'(?i)\.S\d+|\.E\d+|-第\d+集', base_safe_name)[0]
-                clean_show = re.sub(r'\s*\(\d{4}\)', '', clean_show)
-                show_identifier = re.sub(r'(?i)\s*(HFR|HQ|IQ|HDR|SDR|DV|4K|1080p|720p)\b', '', clean_show).strip()
-                
-            bind_key = show_identifier
+            # =========================================================
+            # 🧼 终极洗名引擎：斩断年份后缀，提取 PT 核心元数据 (V10 专属)
+            # =========================================================
+            raw_name_for_show = show_name_from_url if show_name_from_url else base_safe_name
+            
+            # 1. 终极剧名切刀：以“年份(带括号或被点包围)”或“Sxx/Exx/第x集”为切割点，一刀斩断后面所有冗余(如 [tmdbid-xxx])
+            split_pattern = r'(?i)(?:\s*[\(（\[\{](?:19\d{2}|20\d{2})[\)）\]\}]\s*|\.(?:19\d{2}|20\d{2})\.|\s*\.?S\d{1,2}E\d{1,3}\.?\s*|\s*\.?S\d{1,2}\.?\s*|\s*\.?E\d{1,3}\.?\s*|-第\d+集)'
+            parts = re.split(split_pattern, raw_name_for_show)
+            clean_show = parts[0].strip()
+            
+            # 2. 清理可能前置的画质标签，替换特殊符号，保证剧名绝对纯净
+            show_identifier = re.sub(r'(?i)\b(HDRVivid|HDR10\+|HDR10|HFR|HQ|IQ|HDR|SDR|DV|DoVi|HDV|4K|2160p|1080p|720p|WEB-DL|Remux|BluRay)\b', '', clean_show)
+            show_identifier = re.sub(r'[\._]', ' ', show_identifier).strip() # 点和下划线转为空格
+            show_identifier = re.sub(r'\s{2,}', ' ', show_identifier) # 压缩多余空格
+            show_identifier = show_identifier.replace(' ', '.') # 最终转换为标准的点号分隔
+            
+            bind_key = show_identifier.replace('.', ' ') # 用于哈希路由绑定的原始剧名
+            
             ext = os.path.splitext(base_safe_name)[1]
             if not ext or len(ext) > 6: ext = ".mp4"
 
+            # 3. 精准提取 S 季号、E 集号
             ep_num = None
             for p in [r'(?i)E(?:P)?\s*0*(\d+)', r'第\s*0*(\d+)\s*[集话期]', r'(?:\[|\()0*(\d+)(?:\]|\))', r'(?i)episode\s*0*(\d+)']:
                 m = re.search(p, base_safe_name)
                 if m: 
                     ep_num = int(m.group(1)); break
+                    
             s_match = re.search(r'(?i)S0*(\d+)', base_safe_name)
             s_num = int(s_match.group(1)) if s_match else 1
-            year_match = re.search(r'(?<!\d)(19\d{2}|20\d{2})(?!\d)', base_safe_name)
-            year_str = f".{year_match.group(1)}" if year_match else ""
+            
+            # 4. 精准提取年份 (防误伤 Blade Runner 2049 这种带有数字的剧名)
+            year_str = ""
+            year_m = re.search(r'[\(\[\{](19\d{2}|20\d{2})[\)\]\}]|\.(19\d{2}|20\d{2})\.', base_safe_name)
+            if year_m:
+                year_str = f".{year_m.group(1) or year_m.group(2)}"
+            else:
+                ym_fallback = re.findall(r'(?<!\d)(19\d{2}|20\d{2})(?!\d)', base_safe_name)
+                if ym_fallback: year_str = f".{ym_fallback[-1]}"
 
-            if show_identifier and ep_num is not None: safe_name = f"{show_identifier}.S{s_num:02d}E{ep_num:02d}{year_str}{ext}"
-            else: safe_name = f"{show_identifier}{year_str}{ext}" if show_identifier else base_safe_name
+            # 5. 组装最基础的文件名主体：Show.Name.S01E01.2026
+            if show_identifier and ep_num is not None: 
+                safe_name = f"{show_identifier}.S{s_num:02d}E{ep_num:02d}{year_str}"
+            else: 
+                safe_name = f"{show_identifier}{year_str}" if show_identifier else base_safe_name.replace(' ', '.')
+                if safe_name.endswith(ext): safe_name = safe_name[:-len(ext)]
 
+            # 6. 补充秒传关键信息 (视频/音频/压制组/媒介) —— 满足 PT 强迫症
             tags = []
-            for t in re.findall(r'(?i)\b(1080p|2160p|4K|DV|HQ|HDR|SDR|IQ|HFR|H\.?26[45]|x\.?26[45])\b', base_safe_name + " " + show_name_from_url):
-                t_u = t.upper().replace('.', '')
+            # 👈 正则中加入了 HDRVivid
+            tag_pattern = r'(?i)\b(1080p|2160p|4K|8K|DV|DoVi|HQ|HDRVivid|HDR10\+|HDR10|HDR|SDR|IQ|HFR|10bit|8bit|WEB-DL|WEBRip|BluRay|BDRip|Remux|HDTV|AAC|EAC3|AC3|DDP|DTS-HD\s?MA|DTS-HD|DTS|TrueHD|Atmos|FLAC|APE|H\.?26[45]|x\.?26[45]|AVC|HEVC)\b'
+            
+            for t in re.findall(tag_pattern, base_safe_name + " " + show_name_from_url):
+                t_u = t.upper().replace('.', '').replace(' ', '')
+                # 归一化标准名
                 if t_u == '1080P': t_u = '1080p'
                 elif t_u == '2160P': t_u = '2160p'
-                elif t_u == 'X264': t_u = 'H264'
-                elif t_u == 'X265': t_u = 'H265'
+                elif t_u in ['X264', 'H264', 'AVC']: t_u = 'H264'
+                elif t_u in ['X265', 'H265', 'HEVC']: t_u = 'H265'
+                elif t_u == 'DOVI': t_u = 'DV'
+                elif t_u == 'HDRVIVID': t_u = 'HDRVivid'  # 👈 新增 HDRVivid 大小写规范化
+                elif t_u == 'DTS-HDMA': t_u = 'DTS-HD.MA'
+                elif t_u == 'TRUEHD': t_u = 'TrueHD'
+                elif t_u == 'WEB-DL': t_u = 'WEB-DL'
                 if t_u not in tags: tags.append(t_u)
                     
             tag_str = "." + ".".join(tags) if tags else ""
-            if tag_str:
-                if safe_name.endswith(ext): safe_name = safe_name[:-len(ext)] + tag_str + ext
-                else: safe_name = safe_name + tag_str + ext
-                
+            
+            # 7. 终极组合：剧名 + 标签 + 扩展名
+            safe_name = safe_name + tag_str + ext
+            
+            # --- 冲突检测（保留原逻辑） ---
             with cache_lock:
                 name_collided = any(v.get('fid') != 'processing' and f_md5 != k and safe_name == (v.get('show_name') + ext if 'show_name' in v else "") for k, v in upload_cache.items())
                 if name_collided:
                     size_tag = f".{human_size.replace(' ', '')}"
                     safe_name = safe_name[:-len(ext)] + size_tag + ext if safe_name.endswith(ext) else safe_name + size_tag + ext
+            # =========================================================
 
             current_time = time.time()
             download_url = None
@@ -2510,8 +2579,7 @@ def play():
                                 upload_cache[f_md5]['download_url'] = download_url
                                 upload_cache[f_md5]['url_time'] = current_time
                                 upload_cache[f_md5]['is_personal'] = (c_type == 'personal')
-                            if c_type == 'personal': threading.Thread(target=personal_cleanup_worker, args=(real_fid, target_sk, target_cookie, f_md5), daemon=True).start()
-                            else: threading.Thread(target=cleanup_worker, args=(safe_name, f_md5, fam_id, fam_fd, target_sk), daemon=True).start()
+                            start_cleanup_once(c_type, f_md5, real_fid, safe_name, fam_id, fam_fd, target_sk, target_cookie)
                             break
 
                     except Exception as e:
@@ -2549,8 +2617,7 @@ def play():
                                             upload_cache[f_md5]['download_url'] = download_url
                                             upload_cache[f_md5]['url_time'] = current_time
                                             upload_cache[f_md5]['is_personal'] = (c_type == 'personal')
-                                        if c_type == 'personal': threading.Thread(target=personal_cleanup_worker, args=(real_fid, target_sk, target_cookie, f_md5), daemon=True).start()
-                                        else: threading.Thread(target=cleanup_worker, args=(safe_name, f_md5, fam_id, fam_fd, target_sk), daemon=True).start()
+                                        start_cleanup_once(c_type, f_md5, real_fid, safe_name, fam_id, fam_fd, target_sk, target_cookie)
                                         break
                                 except Exception as e2:
                                     logger.error(f"[{log_tag}自愈后重试依然失败]: {e2}。切换至下一通道...")
@@ -2662,9 +2729,7 @@ def generate_strm_from_openlist_to_local(target_path=None, drive_type='189', fil
             if not show_name and dir_parts: show_name = dir_parts[-1] 
             if not show_name: show_name = "未知剧集"
             
-            show_name = re.sub(r'\s*\(\d{4}\)', '', show_name)
-            show_name = re.sub(r'(?i)\s*(HQ|IQ|HDR|SDR|DV|4K|1080p|720p)\b', '', show_name)
-            show_name = re.sub(r'[《》]', '', show_name).strip()
+            show_name = clean_show_name(show_name)
             
             base_name = os.path.basename(rel_path).rsplit('.', 1)[0]
             
@@ -2779,9 +2844,7 @@ def local_cas_sync_worker():
                             show_name = part; break
                     if show_name == "未知剧集" and dir_parts: show_name = dir_parts[-1]
                     
-                    show_name = re.sub(r'\s*\(\d{4}\)', '', show_name)
-                    show_name = re.sub(r'(?i)\s*(HQ|IQ|HDR|SDR|DV|4K|1080p|720p)\b', '', show_name)
-                    show_name = re.sub(r'[《》]', '', show_name).strip()
+                    show_name = clean_show_name(show_name)
                     base_name = os.path.splitext(file)[0]
                     
                     try:
@@ -2832,9 +2895,7 @@ def local_cas_sync_worker():
                             show_name = part; break
                     if show_name == "未知剧集" and dir_parts: show_name = dir_parts[-1]
                     
-                    show_name = re.sub(r'\s*\(\d{4}\)', '', show_name)
-                    show_name = re.sub(r'(?i)\s*(HQ|IQ|HDR|SDR|DV|4K|1080p|720p)\b', '', show_name)
-                    show_name = re.sub(r'[《》]', '', show_name).strip()
+                    show_name = clean_show_name(show_name)
                     base_name = os.path.splitext(file)[0]
                     
                     try:
@@ -2883,7 +2944,8 @@ def api_make_strm():
         source_cas_path = data.get('source_cas_path')    
         target_local_dir = data.get('target_local_dir') 
         strm_name = data.get('strm_name')                
-        show_name = data.get('show_name')                
+        show_name = data.get('show_name')
+        show_name = clean_show_name(show_name)                
         mode = data.get('mode', '').lower() 
 
         if not all([source_cas_path, strm_name, show_name, target_local_dir]): 
@@ -2980,6 +3042,123 @@ def get_emby_item_path(item_id, media_source_id=None):
     if res_path: return res_path, res_desc
     return _extract_path(API_KEY_APP, "APP(备用)")
 
+def handle_playback_info(item_id):
+    """拦截未探测 .strm 的 PlaybackInfo，跳过 Emby 同步 ffprobe 阻塞，加速 VidHub 首次起播"""
+    def _proxy_raw_to_emby():
+        target_url = f"{EMBY_HOST}{request.full_path.rstrip('?')}"
+        fwd_headers = {k: v for k, v in request.headers if k.lower() not in ('host', 'content-length', 'accept-encoding')}
+        fwd_headers['Accept-Encoding'] = 'identity'
+        r = requests.request(method=request.method, url=target_url, headers=fwd_headers, data=request.get_data(), timeout=15)
+        excluded = ('content-encoding', 'content-length', 'transfer-encoding', 'connection')
+        resp_headers = [(k, v) for k, v in r.headers.items() if k.lower() not in excluded]
+        return Response(r.content, status=r.status_code, headers=resp_headers)
+
+    if request.method == 'OPTIONS':
+        return _proxy_raw_to_emby()
+
+    try:
+        orig_args = list(request.args.items(multi=True))
+        is_real_playback = any(k.lower() in ('isplayback', 'autoopenlivestream') and str(v).lower() == 'true' for k, v in orig_args)
+
+        raw_body = request.get_data()
+        skip_body = raw_body
+        if request.method == 'POST' and raw_body:
+            try:
+                body_json = json.loads(raw_body.decode('utf-8'))
+                if isinstance(body_json, dict):
+                    for bk in list(body_json.keys()):
+                        if bk.lower() in ('isplayback', 'autoopenlivestream'):
+                            if str(body_json[bk]).lower() == 'true':
+                                is_real_playback = True
+                            body_json[bk] = False
+                    skip_body = json.dumps(body_json).encode('utf-8')
+            except:
+                pass
+
+        # 仅浏览详情页(非真实点播)时直接原样透传给 Emby
+        if not is_real_playback:
+            return _proxy_raw_to_emby()
+
+        # 1. 先用无探测参数向本地 Emby 拿基础 MediaSources（不触发 ffprobe，~10ms 返回）
+        skip_params = [(k, v) for k, v in orig_args if k.lower() not in ('isplayback', 'autoopenlivestream')]
+        skip_params.extend([('IsPlayback', 'false'), ('AutoOpenLiveStream', 'false')])
+
+        fwd_headers = {k: v for k, v in request.headers if k.lower() not in ('host', 'content-length', 'accept-encoding')}
+        fwd_headers['Accept-Encoding'] = 'identity'
+
+        res = requests.request(
+            method=request.method,
+            url=f"{EMBY_HOST}{request.path}",
+            params=skip_params,
+            headers=fwd_headers,
+            data=skip_body,
+            timeout=10
+        )
+        if res.status_code != 200:
+            return _proxy_raw_to_emby()
+
+        data = res.json()
+        media_sources = data.get('MediaSources', [])
+
+        # 2. 检查是否存在“未探测过媒体信息”的 .strm
+        has_unprobed_strm = any(
+            (str(ms.get('Path', '')).lower().endswith('.strm') or str(ms.get('Container', '')).lower() == 'strm')
+            and not ms.get('MediaStreams')
+            for ms in media_sources
+        )
+
+        # 如果已经探测过，或者不是 .strm，走原版请求保证 100% 兼容
+        if not has_unprobed_strm:
+            return _proxy_raw_to_emby()
+
+        # 3. 补全直连属性并剔除转码指令，让 VidHub 直接拉流走 5001 -> 302
+        play_session_id = data.get('PlaySessionId', '')
+        api_key = request.args.get('api_key') or request.args.get('X-Emby-Token') or ''
+
+        for ms in media_sources:
+            ms_path = str(ms.get('Path', ''))
+            is_strm = ms_path.lower().endswith('.strm') or str(ms.get('Container', '')).lower() == 'strm'
+            if is_strm and not ms.get('MediaStreams'):
+                ext_m = re.search(r'\.(mkv|mp4|ts|m2ts|avi|mov|flv|webm|iso)(?:-[^./\\]+)?\.strm$', ms_path, re.IGNORECASE)
+                container = ext_m.group(1).lower() if ext_m else 'mkv'
+                if container in ('iso', 'm2ts'):
+                    container = 'mkv'
+
+                ms['Container'] = container
+                ms['SupportsDirectPlay'] = True
+                ms['SupportsDirectStream'] = True
+                ms['SupportsTranscoding'] = False
+                ms['IsInfiniteStream'] = False
+                ms['RequiresOpening'] = False
+                ms['RequiresClosing'] = False
+                ms.pop('TranscodingUrl', None)
+                ms.pop('TranscodingSubProtocol', None)
+                ms.pop('TranscodingContainer', None)
+
+                ds_url = ms.get('DirectStreamUrl', '')
+                if ds_url:
+                    ds_url = re.sub(r'\.strm\b', f'.{container}', ds_url, flags=re.IGNORECASE)
+                else:
+                    ms_id = ms.get('Id') or item_id
+                    ds_url = f"/videos/{item_id}/stream.{container}?Static=true&MediaSourceId={ms_id}"
+                    if play_session_id:
+                        ds_url += f"&PlaySessionId={play_session_id}"
+                    if api_key:
+                        ds_url += f"&api_key={api_key}"
+                ms['DirectStreamUrl'] = ds_url
+
+        now_t = time.time()
+        if now_t - print_throttle_cache.get(f"pb_skip_{item_id}", 0) > 10:
+            logger.info(f"[跳过探测] 拦截首次 PlaybackInfo 阻塞，极速放行直链 (Item: {item_id})")
+            print_throttle_cache[f"pb_skip_{item_id}"] = now_t
+
+        out_headers = {k: v for k, v in res.headers.items() if k.lower().startswith('access-control-')}
+        out_headers['Content-Type'] = 'application/json; charset=utf-8'
+        return Response(json.dumps(data, ensure_ascii=False), status=200, headers=out_headers)
+    except Exception as e:
+        logger.warning(f"[跳过探测] 异常回退原版接口: {e}")
+        return _proxy_raw_to_emby()
+
 @app_302.route('/', defaults={'path': ''}, methods=['GET', 'HEAD', 'POST', 'OPTIONS'])
 @app_302.route('/<path:full_path>', methods=['GET', 'HEAD', 'POST', 'OPTIONS'])
 def catch_all_for_emby(full_path):
@@ -2989,6 +3168,9 @@ def catch_all_for_emby(full_path):
         return smart_proxy(filename)
     if request.path.startswith('/play'):
         return play()
+    pb_match = re.search(r'/Items/(\d+)/PlaybackInfo', request.path, re.IGNORECASE)
+    if pb_match:
+        return handle_playback_info(pb_match.group(1))
 
     match = re.search(r'/(?:videos|Items)/(\d+)/(?:stream|original|Download)', request.path, re.IGNORECASE)
     if not match: return redirect(f"{EMBY_HOST}{request.full_path}", code=302)

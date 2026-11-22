@@ -5524,3 +5524,1171 @@ def download_torrent(tid):
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5054)
 ```
+9.carpt
+```
+from flask import Flask, render_template_string, Response, request, jsonify
+import requests
+from bs4 import BeautifulSoup
+import urllib.parse
+import re
+import os
+import datetime
+import threading
+import time
+import random
+
+app = Flask(__name__)
+
+# ================= 必须配置的区域 =================
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Referer': 'https://carpt.net/torrents.php',
+    'Connection': 'close',
+    # 👇 请在下方填入你的 CarPT (carpt.net) Cookie
+    'Cookie': 'c_secure_uid=NjA2NDc%3D; c_secure_pass=456d44c44341896f03bfddfd1dcef962; c_secure_ssl=eWVhaA%3D%3D; c_secure_tracker_ssl=eWVhaA%3D%3D; c_secure_login=bm9wZQ%3D%3D'
+}
+
+PROXY_URL = ""
+PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+TIMEOUT = 10
+
+BASE_URL = "https://carpt.net"
+OFFICIAL_URL = f"{BASE_URL}/torrents.php"
+SIGNIN_URL = f"{BASE_URL}/attendance.php"
+
+# 🚀 三台 qBittorrent 节点配置
+QBT_SERVERS = {
+    "177": {
+        "name": "177 节点 (192.168.2.177)",
+        "url": "http://192.168.2.177:8080",
+        "username": "admin",
+        "password": "xxsky1127"
+    },
+    "188": {
+        "name": "188 节点 (192.168.2.188)",
+        "url": "http://192.168.2.188:8080",
+        "username": "admin",
+        "password": "xxsky1127"
+    },
+    "004": {
+        "name": "004 节点 (192.168.2.4)",
+        "url": "http://192.168.2.4:8080",
+        "username": "admin",
+        "password": "xxsky1127"
+    }
+}
+# =================================================
+
+class SafeRequester:
+    """防半死连接包装器：强制短连接 + 偶发抖动自动重试"""
+    @staticmethod
+    def get(url, **kwargs):
+        kwargs.setdefault('timeout', (5, 10))
+        for i in range(2):
+            try:
+                with requests.Session() as s:
+                    s.headers.update({'Connection': 'close'})
+                    return s.get(url, **kwargs)
+            except Exception as e:
+                if i == 1:
+                    raise e
+
+HTTP_SESSION = SafeRequester()
+QBT_SESSIONS = {}
+POSTER_CACHE = {}
+DETAIL_CACHE = {}
+
+AUTO_SIGN_DATE = ""
+AUTO_SIGN_MSG = "待签到"
+NEXT_SIGN_TIME = ""
+
+TECH_KEYWORDS = [
+    'FREE', '50%', '30%', '2X', 'H&R', 'HR', '热门', '官方', '首发', '自制', '禁转', '完结', '分集', '大包',
+    '中字', '英字', '国语', '粤语', '英语', '简繁', '双语', '特效', '杜比', '高帧', '高码', 
+    '臻彩MAX', '高分', '4K', '2160P', '1440P', '1080P', '720P', 'WEB-DL', 'BLU-RAY', 'BLURAY', 'REMUX', 
+    'HDR10+', 'HDR10', 'HDRVIVID', 'HDR', 'DOVI', 'DV', 'SDR', '60FPS', 'HFR', 'HQ', 
+    'H.265', 'H.264', 'H265', 'H264', 'X265', 'X264', 'HEVC', 'AAC', 'DDP', 'ATMOS', 'TRUEHD', 'DTS-HD', '10BIT', 'DIY'
+]
+
+def clean_group_name(grp):
+    """制作组统一去掉末尾的 WEB 字样 (如 UBWEB -> UB, playWEB -> PLAY, CarPT 保持不变)"""
+    if not grp:
+        return ""
+    g = grp.strip().upper()
+    if g.endswith('WEB') and len(g) > 3:
+        g = g[:-3].rstrip('-_')
+    return g
+
+def get_qbt_session(srv_id):
+    cfg = QBT_SERVERS.get(srv_id)
+    if not cfg:
+        return None, None, "未找到该 qB 节点配置"
+    base_url = cfg['url'].rstrip('/')
+    sess = QBT_SESSIONS.get(srv_id)
+    if not sess:
+        sess = requests.Session()
+        QBT_SESSIONS[srv_id] = sess
+
+    try:
+        test_r = sess.get(f"{base_url}/api/v2/app/version", timeout=4)
+        if test_r.status_code == 200:
+            return sess, base_url, None
+    except Exception:
+        return None, None, f"无法连接 {base_url}"
+
+    try:
+        login_r = sess.post(
+            f"{base_url}/api/v2/auth/login",
+            data={"username": cfg.get("username", ""), "password": cfg.get("password", "")},
+            headers={"Referer": base_url},
+            timeout=5
+        )
+        if login_r.status_code == 200 and "Ok." in login_r.text:
+            return sess, base_url, None
+        return None, None, "qB 登录失败，请检查账号密码配置"
+    except Exception as e:
+        return None, None, f"qB 登录异常: {str(e)}"
+
+def do_attendance():
+    """执行 CarPT 签到并更新状态"""
+    global AUTO_SIGN_DATE, AUTO_SIGN_MSG
+    today = datetime.date.today().isoformat()
+    try:
+        r = HTTP_SESSION.get(SIGNIN_URL, headers=HEADERS, proxies=PROXIES)
+        r.encoding = 'utf-8'
+        txt = BeautifulSoup(r.text, 'html.parser').get_text(" ", strip=True)
+        if "登录" in txt and "attendance" not in r.url:
+            AUTO_SIGN_MSG = "Cookie失效"
+            return False, "⚠️ 签到失败：Cookie 已失效！"
+        if any(k in txt for k in ["已经签到", "已签到", "签到已得", "请明天再来", "今日已", "已经打卡"]):
+            AUTO_SIGN_DATE = today
+            AUTO_SIGN_MSG = "今日已签到"
+            return True, "☕ 今天已经在 CarPT 签到过了！"
+        if any(k in txt for k in ["签到成功", "获得", "魔力值", "连续签到", "第"]):
+            AUTO_SIGN_DATE = today
+            AUTO_SIGN_MSG = "今日已签到"
+            m = re.search(r'(签到成功[^\s。！]{0,30}|这是您的第[^\s。！]{0,35}|签到已得\d+)', txt)
+            return True, (f"🎉 {m.group(1)}" if m else "🎉 自动签到成功，魔力值已到账！")
+        AUTO_SIGN_DATE = today
+        AUTO_SIGN_MSG = "今日已签到"
+        return True, f"✅ 已完成签到请求：{txt[:40]}"
+    except Exception as e:
+        return False, f"❌ 签到网络请求出错: {str(e)}"
+
+def auto_signin_scheduler():
+    """后台守护线程：每天 08:00~11:30 随机时间自动签到"""
+    global NEXT_SIGN_TIME
+    time.sleep(5)
+    today_str = datetime.date.today().isoformat()
+    if AUTO_SIGN_DATE != today_str:
+        do_attendance()
+
+    target_date = None
+    target_dt = None
+
+    while True:
+        try:
+            now = datetime.datetime.now()
+            today = now.date()
+            if AUTO_SIGN_DATE == today.isoformat():
+                tomorrow = today + datetime.timedelta(days=1)
+                if target_date != tomorrow:
+                    target_date = tomorrow
+                    rand_hour = random.randint(8, 11)
+                    rand_min = random.randint(0, 59) if rand_hour < 11 else random.randint(0, 30)
+                    rand_sec = random.randint(0, 59)
+                    target_dt = datetime.datetime.combine(tomorrow, datetime.time(rand_hour, rand_min, rand_sec))
+                    NEXT_SIGN_TIME = target_dt.strftime("%m-%d %H:%M")
+            else:
+                if target_dt is None or now >= target_dt:
+                    ok, _ = do_attendance()
+                    if not ok:
+                        target_dt = now + datetime.timedelta(minutes=random.randint(15, 30))
+                        NEXT_SIGN_TIME = target_dt.strftime("%H:%M 重试")
+        except Exception:
+            pass
+        time.sleep(60)
+
+if os.environ.get('WERKZEUG_RUN_MAIN') != 'true':
+    threading.Thread(target=auto_signin_scheduler, daemon=True).start()
+
+def purify_tags(tags):
+    valid = []
+    for t in tags:
+        clean_t = str(t).upper()
+        if '剩余' in clean_t or '🕒' in clean_t:
+            valid.append(t)
+        elif clean_t in [k.upper() for k in TECH_KEYWORDS] or re.match(r'^[\d]+%$', clean_t):
+            valid.append(t)
+            
+    final_tags = []
+    time_tags = [t for t in valid if '剩余' in t]
+    best_time = max(time_tags, key=len) if time_tags else None
+    clock_tags = [t for t in valid if '🕒' in t]
+    best_clock = clock_tags[-1] if clock_tags else None
+    
+    for t in valid:
+        if '剩余' in t:
+            if t == best_time and best_time not in final_tags: final_tags.append(t)
+        elif '🕒' in t:
+            if t == best_clock and best_clock not in final_tags: final_tags.append(t)
+        elif t not in final_tags: final_tags.append(t)
+    return final_tags
+
+def auto_extract_tags(text, current_tags):
+    if not text: return current_tags
+    en_matches = re.findall(r'(?i)\b(4K|2160P|1440P|1080P|720P|WEB-DL|BLU-RAY|BLURAY|REMUX|HDR10\+|HDR10|HDRVIVID|HDR|DOVI|DV|SDR|60FPS|HFR|HQ|H\.?265|H\.?264|X265|X264|HEVC|AAC|DDP|ATMOS|TRUEHD|DTS-HD|10BIT)\b', text)
+    cn_matches = re.findall(r'(杜比|高帧|高码|臻彩MAX|高分|完结|分集|大包|国语|中字|英字|粤语|英语|简繁|双语|特效|官方|首发|自制|禁转|DIY)', text)
+    disc_matches = re.findall(r'(50%|30%|2X)', text.upper())
+    for tag in [m.upper() for m in en_matches] + cn_matches + disc_matches:
+        if not any(tag.upper() in str(t).upper() or str(t).upper() in tag.upper() for t in current_tags):
+            current_tags.append(tag)
+    return current_tags
+
+def sort_tags(tags):
+    top_pri, top_sec, bot_disc, bot_pri, bot_sec = [], [], [], [], []
+    remaining = list(tags)
+    
+    t_res = ['4K', '2160P', '1440P', '1080P', '720P']
+    t_hdr = ['HDRVIVID', 'HDR10+', 'HDR10', 'HDR', 'DOVI', 'DV', 'SDR']
+    t_fps = ['60FPS', 'HFR', '高帧', '臻彩MAX', 'BLU-RAY', 'BLURAY', 'REMUX']
+    t_enc = ['WEB-DL', 'H.265', 'H.264', 'H265', 'H264', 'X265', 'X264', 'HEVC', 'AAC', 'DDP', 'ATMOS', 'TRUEHD', 'DTS-HD', '杜比', '10BIT', 'HQ', '高码']
+    
+    for t in list(remaining):
+        t_upper = str(t).upper()
+        if '%' in t_upper or '2X' in t_upper or t_upper in ['免费', 'FREE', '30%', '50%', 'H&R', 'HR']:
+            if t_upper not in ['FREE', '免费']: bot_disc.append(t)
+            remaining.remove(t)
+            
+    for kw in t_res + t_hdr + t_fps:
+        for t in list(remaining):
+            if kw in str(t).upper() and t in remaining: top_pri.append(t); remaining.remove(t)
+    for kw in t_enc:
+        for t in list(remaining):
+            if kw in str(t).upper() and t in remaining: top_sec.append(t); remaining.remove(t)
+    for kw in ['官方', '首发', '自制', '热门', '完结', '分集', '大包', '高分', 'DIY', '禁转']:
+        for t in list(remaining):
+            if kw in str(t).upper() and t in remaining: bot_pri.append(t); remaining.remove(t)
+    for kw in ['国语', '中字', '英字', '粤语', '英语', '简繁', '双语', '特效', '字幕']:
+        for t in list(remaining):
+            if kw in str(t).upper() and t in remaining: bot_sec.append(t); remaining.remove(t)
+                
+    for t in list(remaining): bot_pri.append(t)
+    return top_pri, top_sec, bot_disc, bot_pri, bot_sec
+
+def fetch_details_info(tid):
+    tid_str = str(tid)
+    if tid_str in DETAIL_CACHE: return DETAIL_CACHE[tid_str]
+    try:
+        r = HTTP_SESSION.get(f"{BASE_URL}/details.php?id={tid}", headers=HEADERS, proxies=PROXIES)
+        raw_html = r.text
+        soup = BeautifulSoup(raw_html, 'html.parser')
+        extra_tags = []
+
+        text_clean = soup.get_text(separator=' ')
+        tm2 = re.search(r'(?:免费剩余时间|免费剩余|优惠剩余时间|剩余时间|还有|剩余)[:：\s]+(\d+\s*[年月周天小时分秒钟]+(?:\s*\d+\s*[年月周天小时分秒钟]+)*)', text_clean)
+        if tm2: extra_tags.append(f"剩余时间: {tm2.group(1).strip()}")
+
+        img_src = POSTER_CACHE.get(tid_str, "")
+        descr_div = soup.find('div', id='kdescr')
+        if descr_div and descr_div.find('img'): 
+            cand = descr_div.find('img').get('data-src') or descr_div.find('img').get('src') or ""
+            if cand and not any(x in cand.lower() for x in ['smilies', 'icon', 'logo', 'button', 'rule', 'pic/']):
+                img_src = cand
+        if not img_src:
+            for img in soup.find_all('img'):
+                src = img.get('data-src') or img.get('src') or ""
+                if src and not any(x in src.lower() for x in ['category', 'smilies', 'icon', 'logo', 'avatar', 'rating', 'button', 'rule', 'pic/', 'caticons']):
+                    img_src = src; break
+        if img_src and not img_src.startswith('http'): img_src = f"{BASE_URL}/" + img_src.lstrip('/')
+        if img_src: POSTER_CACHE[tid_str] = img_src
+
+        size = "未知"
+        size_match = re.search(r'大小.*?([\d\.]+\s*[KMGTP]B)', raw_html, re.IGNORECASE)
+        if size_match: size = size_match.group(1).upper()
+
+        h1 = soup.find('h1')
+        release_group = ""
+        if h1:
+            h1_text = h1.get_text(strip=True)
+            for kw in ['免费', 'FREE', '50%', '30%', '2X']:
+                if kw in h1_text.upper():
+                    if kw in ['免费', 'FREE'] and 'Free' not in extra_tags: extra_tags.append('Free')
+                    elif kw not in extra_tags: extra_tags.append(kw)
+            group_match = re.search(r'[-@]([A-Za-z0-9_]+)$', h1_text)
+            if group_match: release_group = clean_group_name(group_match.group(1))
+
+        sub_text = ""
+        sub_td = soup.find('td', class_='rowhead', string=re.compile('副标题|副標題'))
+        if sub_td and sub_td.find_next_sibling('td'):
+            sub_text = sub_td.find_next_sibling('td').get_text(strip=True)
+        
+        extra_tags = auto_extract_tags((h1.get_text(strip=True) if h1 else "") + " " + sub_text, extra_tags)
+        res = (img_src, size, purify_tags(extra_tags), release_group, sub_text)
+        DETAIL_CACHE[tid_str] = res
+        return res
+    except Exception:
+        return POSTER_CACHE.get(tid_str, ""), "未知", [], "", ""
+
+def parse_user_account():
+    """直接从 CarPT 顶部欢迎栏提取精准账户信息 (欢迎回来, xxsky ... 魔力值 [使用]: 1,106.9 ... 分享率: 89.932)"""
+    global AUTO_SIGN_DATE, AUTO_SIGN_MSG
+    resp = HTTP_SESSION.get(OFFICIAL_URL, headers=HEADERS, proxies=PROXIES)
+    soup = BeautifulSoup(resp.text, 'html.parser')
+    plain_text = soup.get_text(" ", strip=True)
+
+    if "签到已得" in plain_text:
+        AUTO_SIGN_DATE = datetime.date.today().isoformat()
+        AUTO_SIGN_MSG = "今日已签到"
+
+    username = "CarPT车友"
+    u_m = re.search(r'欢迎回来[\s,，]*([A-Za-z0-9_\-\u4e00-\u9fa5]+)', plain_text)
+    if u_m:
+        username = u_m.group(1).strip()
+
+    bonus = "0"
+    b_m = re.search(r'魔力值[^:\d]{0,15}[:：]\s*([\d\.,]+)', plain_text)
+    if b_m:
+        bonus = b_m.group(1).strip()
+
+    upload = "0.00 KB"
+    download = "0.00 KB"
+    up_m = re.search(r'上传量?\s*[:：]?\s*([\d\.,]+\s*[KMGTP]B)', plain_text, re.I)
+    if up_m: upload = up_m.group(1).strip()
+    down_m = re.search(r'下载量?\s*[:：]?\s*([\d\.,]+\s*[KMGTP]B)', plain_text, re.I)
+    if down_m: download = down_m.group(1).strip()
+
+    down_num_m = re.search(r'^([\d\.]+)', download)
+    down_val = float(down_num_m.group(1)) if down_num_m else 0.0
+    if down_val == 0.0 or re.search(r'分享率\s*[:：]?\s*(?:无限|Inf|∞)', plain_text, re.I):
+        ratio = "无限"
+    else:
+        r_m = re.search(r'分享率\s*[:：]?\s*([\d\.,]+)', plain_text)
+        ratio = r_m.group(1) if r_m else "无限"
+
+    return {
+        'username': username,
+        'bonus': bonus,
+        'ratio': ratio,
+        'upload': upload,
+        'download': download
+    }
+
+def is_carpt_sticky(before_html, chunk_soup):
+    """
+    CarPT 专属三重强力置顶识别：
+    1. 标题前方存在置顶小风车/图钉图标 (sticky / top / pin)
+    2. 外层 tr 或 td 含有置顶背景色 class (sticky_bg / sticky_normal / sticky_top / #d0e8ff 等浅蓝浅黄背景)
+    3. 包含置顶文字或 title="置顶"
+    """
+    if re.search(r'(?i)(?:sticky|pin\.gif|top\.gif|置顶|置頂)', before_html):
+        return True
+    for img in chunk_soup.find_all('img'):
+        src = img.get('src', '').lower()
+        alt = (img.get('alt', '') + ' ' + img.get('title', '') + ' ' + ' '.join(img.get('class', []))).lower()
+        if any(w in src or w in alt for w in ['sticky', 'pin.gif', '置顶', '置頂', 'top']):
+            return True
+    return False
+
+def parse_torrents_page(seen_ids, is_search=False, skip_sticky=False, page=0, query=""):
+    global AUTO_SIGN_DATE, AUTO_SIGN_MSG
+    torrents = []
+    try:
+        url = f"{BASE_URL}/torrents.php"
+        params = []
+        if is_search and query:
+            url += f"?incldead=1&spstate=0&inclbookmarked=0&search={urllib.parse.quote(query)}&search_area=0&search_mode=0"
+            if page > 0: url += f"&page={page}"
+        else:
+            if page > 0: params.append(f"page={page}")
+            if params: url += ("&" if "?" in url else "?") + "&".join(params)
+            
+        resp = HTTP_SESSION.get(url, headers=HEADERS, proxies=PROXIES)
+        if resp.status_code in [403, 503] or "Just a moment" in resp.text:
+            return None, "🚨 遭遇 Cloudflare 拦截，请更新 Cookie", 0
+        if resp.status_code != 200:
+            return None, f"获取数据失败，状态码: {resp.status_code}", 0
+        raw_html = resp.text
+        if "登录" in raw_html and "torrents.php" not in resp.url:
+            return None, "⚠️ Cookie 已失效！请重新获取", 0
+
+        if "签到已得" in raw_html:
+            AUTO_SIGN_DATE = datetime.date.today().isoformat()
+            AUTO_SIGN_MSG = "今日已签到"
+
+        global_free_remaining = ""
+        gf_m = re.search(r'全站\s*\[?Free\]?\s*生效中.*?~\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})', raw_html, re.I | re.S)
+        if gf_m:
+            try:
+                end_dt = datetime.datetime.strptime(gf_m.group(1).strip(), "%Y-%m-%d %H:%M:%S")
+                diff = end_dt - datetime.datetime.now()
+                if diff.total_seconds() > 0:
+                    d = diff.days
+                    h = diff.seconds // 3600
+                    m = (diff.seconds % 3600) // 60
+                    global_free_remaining = f"剩余时间: {d}天{h}时" if d > 0 else f"剩余时间: {h}时{m}分"
+            except Exception:
+                global_free_remaining = "全站Free中"
+
+        # 1. 严格从 <table class="torrents"> 开始截取
+        table_start = re.search(r'<table[^>]*class=["\']?[^"\']*torrents[^"\']*["\']?', raw_html, re.I)
+        list_html = raw_html[table_start.start():] if table_start else raw_html
+
+        # 2. 找到所有真正的种子主标题链接
+        link_pattern = re.compile(r'<a\s+[^>]*href=["\']([^"\']*details\.php\?id=(\d+)[^"\']*)["\'][^>]*>(.*?)</a>', re.I | re.S)
+        valid_matches = []
+        seen_in_page = set()
+
+        for m in link_pattern.finditer(list_html):
+            href, tid, inner_html = m.group(1), m.group(2), m.group(3)
+            if tid in seen_in_page: continue
+            if any(b in href.lower() for b in ['userdetails', 'comments', 'download', 'bookmark', 'peerlist', 'snatches']):
+                continue
+            
+            full_a_tag = m.group(0)
+            a_soup = BeautifulSoup(full_a_tag, 'html.parser').find('a')
+            t_txt = (a_soup.get('title') or a_soup.get_text(strip=True)) if a_soup else ""
+            if not t_txt or len(t_txt) < 4:
+                continue
+                
+            seen_in_page.add(tid)
+            valid_matches.append((m.start(), m.end(), tid, t_txt, href))
+
+        raw_count = len(valid_matches)
+        if raw_count == 0 and page == 0:
+            return None, "当前未找到种子数据，请检查 Cookie", 0
+
+        for idx, (start_pos, end_pos, tid, title, href) in enumerate(valid_matches):
+            if tid in seen_ids: continue
+            seen_ids.add(tid)
+
+            prev_end = valid_matches[idx - 1][1] if idx > 0 else 0
+            before_title_html = list_html[max(prev_end, start_pos - 450):start_pos]
+            next_start = valid_matches[idx + 1][0] if idx + 1 < len(valid_matches) else len(list_html)
+            chunk_html = list_html[max(prev_end, start_pos - 350):min(len(list_html), next_start)]
+            after_title_html = list_html[end_pos:min(len(list_html), next_start)]
+            chunk_soup = BeautifulSoup(chunk_html, 'html.parser')
+
+            # 🔥 强力去置顶：识别 CarPT 的蓝色小风车、置顶图钉、置顶行 class
+            if skip_sticky and is_carpt_sticky(before_title_html, chunk_soup):
+                continue
+
+            # 清理主标题末尾可能粘连的 "[热门]" 或 "(新)"
+            title = re.sub(r'\s*(?:\[热门\]|\(新\))\s*$', '', title).strip()
+            link = f"{BASE_URL}/{href.lstrip('/')}"
+            release_group = ""
+            group_match = re.search(r'[-@]([A-Za-z0-9_]+)$', title.strip())
+            if group_match:
+                release_group = clean_group_name(group_match.group(1))
+
+            # 3. 提取发布时间、体积、上传(做种)数、下载数
+            size, seeders, leechers, time_col_text = "未知", "0", "0", ""
+            after_soup = BeautifulSoup(after_title_html, 'html.parser')
+            
+            cell_texts = []
+            for td in after_soup.find_all('td'):
+                if not td.find('td'):
+                    txt = td.get_text(" ", strip=True)
+                    if txt != "":
+                        cell_texts.append(txt)
+
+            for i, txt in enumerate(cell_texts):
+                sz_m = re.search(r'^(\d+(?:\.\d+)?)\s*([KMGTP]B)$', txt, re.I)
+                if sz_m:
+                    size = f"{sz_m.group(1)} {sz_m.group(2).upper()}"
+                    if i - 1 >= 0:
+                        prev_t = re.sub(r'\s+', '', cell_texts[i - 1])
+                        if any(u in prev_t for u in ['年', '月', '周', '天', '时', '分', '秒']):
+                            time_col_text = prev_t
+                    if i + 1 < len(cell_texts):
+                        s_m = re.search(r'(\d+)', cell_texts[i + 1].replace(',', ''))
+                        if s_m: seeders = s_m.group(1)
+                    if i + 2 < len(cell_texts):
+                        l_m = re.search(r'(\d+)', cell_texts[i + 2].replace(',', ''))
+                        if l_m: leechers = l_m.group(1)
+                    break
+
+            if size == "未知" or (seeders == "0" and leechers == "0" and not time_col_text):
+                plain_after = re.sub(r'<[^>]+>', ' ', after_title_html)
+                plain_after = re.sub(r'\s+', ' ', plain_after)
+                combo_m = re.search(
+                    r'(\d+\s*[年月周天时分秒][^\s]{0,6}|\d{4}-\d{2}-\d{2})?\s*(\d+(?:\.\d+)?)\s*([KMGTP]B)\s+(\d+)\s+(\d+)',
+                    plain_after, re.I
+                )
+                if combo_m:
+                    if combo_m.group(1) and not time_col_text:
+                        time_col_text = re.sub(r'\s+', '', combo_m.group(1))
+                    size = f"{combo_m.group(2)} {combo_m.group(3).upper()}"
+                    seeders = combo_m.group(4)
+                    leechers = combo_m.group(5)
+
+            tags = []
+            if time_col_text: tags.append(f"🕒 {time_col_text}")
+
+            # 4. 识别 Free、2X、H&R 图标及剩余时间
+            chunk_text = chunk_soup.get_text(" ", strip=True)
+            if re.search(r'(?i)\b(free|2xfree)\b|免费|剩余时间', chunk_text) or re.search(r'(?i)pro_free|free\.gif|2up', chunk_html):
+                tags.append('Free')
+            if re.search(r'(?i)\b2x\b|2up', chunk_text + chunk_html):
+                tags.append('2X')
+            if re.search(r'(?i)\bH&amp;R\b|\bH&R\b|hit_run|hr\.gif', chunk_html + " " + chunk_text):
+                tags.append('H&R')
+
+            tm = re.search(r'(?:免费剩余时间|免费剩余|剩余时间|剩余)[:：\s]*(\d+\s*[年月周天小时分秒钟]+(?:\s*\d+\s*[年月周天小时分秒钟]+)*)', chunk_text)
+            if tm:
+                tags.append(f"剩余时间: {tm.group(1).strip()}")
+            elif global_free_remaining:
+                if 'Free' not in tags: tags.append('Free')
+                tags.append(global_free_remaining)
+
+            # 5. 提取副标题与彩色胶囊标签（官方、中字、国语、DIY、HDR等）
+            subtitle = ""
+            sub_zone_html = after_title_html
+            sz_idx = sub_zone_html.find(size.split()[0]) if size != "未知" else -1
+            if sz_idx != -1: sub_zone_html = sub_zone_html[:sz_idx]
+            
+            sub_soup = BeautifulSoup(sub_zone_html, 'html.parser')
+            for br in sub_soup.find_all('br'): br.replace_with('\n')
+            for sp in sub_soup.find_all(['span', 'img', 'a', 'b', 'font']):
+                sp_t = sp.get_text(strip=True).replace('[', '').replace(']', '')
+                if sp_t.upper() in ['FREE', '免费']:
+                    if 'Free' not in tags: tags.append('Free')
+                    sp.decompose()
+                elif sp_t.upper() in ['H&R', 'HR']:
+                    if 'H&R' not in tags: tags.append('H&R')
+                    sp.decompose()
+                elif sp_t.upper() in [k.upper() for k in TECH_KEYWORDS]:
+                    if sp_t not in tags: tags.append(sp_t)
+                    sp.decompose()
+                
+            for line in sub_soup.get_text(" ", strip=True).split('\n'):
+                line = line.strip()
+                if not line: continue
+                line = re.sub(r'\[?奖励魔力[:：\s]*[\d,]+\]?', '', line)
+                line = re.sub(r'(?:免费剩余时间|免费剩余|优惠剩余时间|剩余时间|剩余)[:：\s]*(?:\d+\s*[年月周天小时分秒钟]+(?:\s*\d+\s*[年月周天小时分秒钟]+)*)?', '', line).strip()
+                line = re.sub(r'(?i)\b(2X|Free|N/A|H&R)\b|\(新\)|\[热门\]|免费|置顶|匿名|\b\d+\.\d+\b', '', line).strip()
+                if len(line) > 2 and (re.search(r'[\u4e00-\u9fa5]', line) or '/' in line or '|' in line):
+                    parts = [p.strip() for p in re.split(r'[\|]+', line) if p.strip() and p.strip().upper() not in [k.upper() for k in TECH_KEYWORDS]]
+                    if parts:
+                        subtitle = ' | '.join(parts)
+                        break
+
+            tags = purify_tags(auto_extract_tags(title + " " + subtitle, tags))
+            torrents.append({
+                'id': tid, 'title': title, 'link': link, 'subtitle': subtitle,
+                'img': POSTER_CACHE.get(str(tid), ""), 'seeders': seeders, 'leechers': leechers, 'size': size,
+                'tags': tags, 'group': release_group
+            })
+
+        return torrents, None, raw_count
+    except Exception as e:
+        return None, f"解析异常: {str(e)}", 0
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <title>CarPT 手机端</title>
+    <style>
+        :root { --bg-color: #f3faf5; --card-bg: #ffffff; --text-main: #1e293b; --text-sub: #64748b; --border-color: #e2e8f0; --topbar-bg: #ffffff; --icon-bg: #dcfce7; --primary-color: #15803d; }
+        [data-theme="dark"] { --bg-color: #121212; --card-bg: #1e1e1e; --text-main: #f1f5f9; --text-sub: #94a3b8; --border-color: #333333; --topbar-bg: #1e1e1e; --icon-bg: #064e3b; --primary-color: #22c55e; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background-color: var(--bg-color); color: var(--text-main); margin: 0; padding: 0; padding-top: 55px; transition: background-color 0.3s; }
+        
+        .top-bar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: var(--topbar-bg); display: flex; align-items: center; justify-content: space-between; padding: 0 15px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); z-index: 100; }
+        .menu-btn { width: 22px; height: 16px; cursor: pointer; display: flex; flex-direction: column; justify-content: space-between; }
+        .menu-btn span { display: block; height: 2px; width: 100%; background: var(--text-main); border-radius: 2px; }
+        .logo { font-weight: 800; font-size: 19px; color: var(--primary-color); display: flex; align-items: center; gap: 5px; letter-spacing: 0.5px; }
+        
+        /* 黑白各半圈精致主题切换图标 */
+        .theme-half-circle { width: 24px; height: 24px; cursor: pointer; display: flex; align-items: center; justify-content: center; border-radius: 50%; transition: transform 0.35s ease; color: var(--text-main); user-select: none; }
+        [data-theme="dark"] .theme-half-circle { transform: rotate(180deg); }
+
+        .sidebar { position: fixed; top: 0; left: -260px; bottom: 0; width: 260px; background: var(--card-bg); z-index: 1001; transition: left 0.3s; box-shadow: 2px 0 10px rgba(0,0,0,0.1); padding-top: 60px; display: flex; flex-direction: column; }
+        .sidebar.open { left: 0; }
+        .menu-item { padding: 16px 24px; font-size: 16px; font-weight: 500; color: var(--text-main); text-decoration: none; display: block; border-bottom: 1px solid var(--border-color); }
+        .menu-item.active { color: var(--primary-color); border-left: 4px solid var(--primary-color); background: rgba(21,128,61,0.08); }
+        .overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 1000; opacity: 0; pointer-events: none; transition: opacity 0.3s; }
+        .overlay.open { opacity: 1; pointer-events: auto; }
+
+        .container { padding: 5px 10px 10px 10px; }
+        .global-search-container { display: flex; gap: 8px; margin: 5px 5px 15px 5px; align-items: center; background: var(--card-bg); padding: 5px; border-radius: 20px; border: 1px solid var(--border-color); }
+        .search-input { flex: 1; padding: 8px 15px; border: none; outline: none; font-size: 14px; background: transparent; color: var(--text-main); }
+        .search-btn { background: rgba(21,128,61,0.12); color: var(--primary-color); border: none; width: 36px; height: 36px; border-radius: 18px; cursor: pointer; }
+        
+        .list-item { display: flex; gap: 12px; padding: 15px 6px; border-bottom: 1px solid var(--border-color); background: var(--card-bg); border-radius: 8px; margin-bottom: 8px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
+        .poster-wrapper { position: relative; flex-shrink: 0; width: 100px; height: 140px; }
+        .poster { width: 100%; height: 100%; object-fit: cover; border-radius: 8px; background-color: #e2e8f0; }
+        .tag-free { position: absolute; top: 0; left: 0; background: #22c55e; color: #fff; font-size: 10px; font-weight: bold; padding: 2px 6px; border-radius: 8px 0 8px 0; z-index: 10; }
+        
+        .info { flex-grow: 1; display: flex; flex-direction: column; overflow: hidden; justify-content: space-between; padding-bottom: 2px; }
+        .title { font-size: 15px; font-weight: bold; margin-bottom: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.3; color: var(--text-main); text-decoration: none; }
+        .subtitle { font-size: 12px; color: var(--text-sub); line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; margin-bottom: 4px; }
+        .subtitle:empty { display: none; margin: 0; }
+        
+        .stats-and-download { display: flex; justify-content: space-between; align-items: center; gap: 6px; width: 100%; margin-bottom: 4px; }
+        .stats-row { font-size: 12px; color: var(--text-sub); display: flex; align-items: center; gap: 6px; overflow-x: auto; white-space: nowrap; scrollbar-width: none; flex: 1; min-width: 0; }
+        .stats-row::-webkit-scrollbar { display: none; }
+        .stat-item { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+        .seed-icon { color: #22c55e; font-size: 10px; }
+        .leech-icon { color: #ef4444; font-size: 10px; }
+        
+        .tags-wrapper { display: flex; flex-direction: column; gap: 6px; margin-top: auto; width: 100%; overflow: hidden; padding-top: 2px; }
+        .tags-top, .tags-bottom { display: flex; gap: 6px; overflow-x: auto; white-space: nowrap; align-items: center; scrollbar-width: none; }
+        .tags-top:empty, .tags-bottom:empty { display: none; }
+        .secondary-tag { display: none !important; }
+        .show-extra .secondary-tag { display: inline-flex !important; }
+        .badge-toggle { background: #e5e7eb; color: #6b7280; font-size: 10px; padding: 2px 8px; border-radius: 4px; cursor: pointer; font-weight: bold; }
+        
+        .badge { background: #8b5cf6; color: #fff; font-size: 10px; padding: 2px 6px; border-radius: 4px; flex-shrink: 0; }
+        .badge-discount { background: #ef4444; color: #fff; font-size: 10px; padding: 2px 6px; border-radius: 4px; flex-shrink: 0; }
+        .badge-hr { background: #18181b; color: #f87171; border: 1px solid #ef4444; font-size: 10px; padding: 1px 5px; border-radius: 4px; font-weight: bold; flex-shrink: 0; }
+        .badge-tech { background: #0ea5e9; color: #fff; font-size: 10px; padding: 2px 6px; border-radius: 4px; flex-shrink: 0; }
+        .badge-lang { background: #10b981; color: #fff; font-size: 10px; padding: 2px 6px; border-radius: 4px; flex-shrink: 0; }
+        .badge-group { background: #ec4899; color: #fff; font-size: 10px; padding: 2px 5px; border-radius: 4px; font-weight: bold; flex-shrink: 0; } 
+        .badge-carpt { background: linear-gradient(135deg, #2563eb 0%, #3b82f6 100%); color: #fff; font-size: 10px; padding: 2px 5px; border-radius: 4px; font-weight: bold; flex-shrink: 0; }
+        .badge-ubweb { background: linear-gradient(135deg, #e11d48 0%, #f43f5e 100%); color: #fff; font-size: 10px; padding: 2px 5px; border-radius: 4px; font-weight: bold; flex-shrink: 0; }
+        .download-btn { background: var(--primary-color); color: #fff; font-size: 11px; padding: 3px 9px; border-radius: 4px; font-weight: bold; border: none; cursor: pointer; flex-shrink: 0; }
+
+        /* 底部滑出式 qBittorrent 推送面板 */
+        .qbt-modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 2000; opacity: 0; pointer-events: none; transition: opacity 0.25s; }
+        .qbt-modal-mask.open { opacity: 1; pointer-events: auto; }
+        .qbt-sheet { position: fixed; left: 0; right: 0; bottom: -100%; background: var(--card-bg); border-radius: 16px 16px 0 0; padding: 18px 16px 24px 16px; z-index: 2001; transition: bottom 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); max-height: 82vh; overflow-y: auto; box-shadow: 0 -4px 20px rgba(0,0,0,0.15); }
+        .qbt-sheet.open { bottom: 0; }
+        .qbt-sheet-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+        .qbt-sheet-title { font-size: 15px; font-weight: bold; color: var(--text-main); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 85%; }
+        .qbt-close { font-size: 20px; color: var(--text-sub); cursor: pointer; padding: 0 4px; }
+        .qbt-sec-lbl { font-size: 12px; font-weight: bold; color: var(--text-sub); margin: 12px 0 6px 0; display: flex; justify-content: space-between; align-items: center; }
+        .qbt-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+        .qbt-pill { font-size: 12px; padding: 6px 12px; border-radius: 16px; background: var(--bg-color); color: var(--text-main); border: 1px solid var(--border-color); cursor: pointer; user-select: none; }
+        .qbt-pill.active { background: var(--primary-color); color: #fff; border-color: var(--primary-color); font-weight: bold; }
+        .qbt-input { width: 100%; box-sizing: border-box; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--bg-color); color: var(--text-main); font-size: 13px; margin-top: 6px; outline: none; }
+        .qbt-actions { display: flex; gap: 10px; margin-top: 18px; }
+        .qbt-submit-btn { flex: 1; background: var(--primary-color); color: #fff; border: none; padding: 11px; border-radius: 8px; font-size: 14px; font-weight: bold; cursor: pointer; }
+        .qbt-direct-link { padding: 11px 14px; border-radius: 8px; background: var(--bg-color); color: var(--text-sub); font-size: 13px; text-decoration: none; border: 1px solid var(--border-color); text-align: center; font-weight: 500; }
+
+        .account-box { background: var(--card-bg); border-radius: 12px; padding: 24px 20px; text-align: center; border: 1px solid var(--border-color); margin-top: 20px; }
+        .sign-status-pill { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 4px 12px; border-radius: 16px; background: #fef3c7; color: #d97706; font-weight: bold; margin-top: 10px; }
+        .sign-status-pill.done { background: #dcfce7; color: #15803d; }
+        .avatar { width: 70px; height: 70px; background: var(--primary-color); color: #fff; border-radius: 35px; line-height: 70px; font-size: 26px; font-weight: bold; margin: 0 auto 10px; }
+        .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-top: 20px; }
+        .stat-val { font-size: 18px; font-weight: bold; color: var(--primary-color); margin-bottom: 4px; }
+        .stat-lbl { font-size: 12px; color: var(--text-sub); }
+        .btn-signin { background: var(--primary-color); color: #fff; width: 100%; padding: 12px; font-size: 16px; border-radius: 8px; font-weight: bold; margin-top: 20px; border: none; cursor: pointer; }
+        .alert-error { background: #fee2e2; color: #b91c1c; padding: 15px; border-radius: 8px; font-weight: bold; margin: 10px 5px; text-align: center; }
+        .load-more { text-align: center; padding: 15px; margin: 20px 5px; background: var(--card-bg); border-radius: 8px; border: 1px solid var(--border-color); cursor: pointer; color: var(--primary-color); font-weight: bold; }
+    </style>
+</head>
+<body>
+    <script>
+        function setTheme(theme) {
+            if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+            else document.documentElement.removeAttribute('data-theme');
+        }
+        setTheme(localStorage.getItem('carpt_theme') || 'light');
+        window.toggleTags = function(btn) {
+            const wrapper = btn.closest('.tags-wrapper');
+            wrapper.classList.toggle('show-extra');
+            btn.innerText = wrapper.classList.contains('show-extra') ? '收起 ▴' : '... ▾';
+        };
+        function toggleMenu() { 
+            document.getElementById('sidebar').classList.toggle('open'); 
+            document.getElementById('overlay').classList.toggle('open'); 
+        }
+        function cycleTheme() {
+            let t = localStorage.getItem('carpt_theme') === 'dark' ? 'light' : 'dark';
+            localStorage.setItem('carpt_theme', t);
+            setTheme(t);
+        }
+        function manualSign() {
+            const btn = document.getElementById('signinBtn');
+            const pill = document.getElementById('accountSignPill');
+            if (btn) { btn.innerText = '正在签到...'; btn.disabled = true; }
+            fetch('/api/signin').then(r => r.json()).then(d => {
+                if (btn) { btn.innerText = '🚗 立即手动签到'; btn.disabled = false; }
+                if (pill && d.status) {
+                    pill.innerText = d.status;
+                    if (d.ok) pill.classList.add('done');
+                }
+                alert(d.msg + (d.next_time ? '\\n下次随机自动签到: ' + d.next_time : ''));
+            }).catch(e => {
+                if (btn) { btn.innerText = '🚗 立即手动签到'; btn.disabled = false; }
+                alert('请求失败，请检查网络');
+            });
+        }
+    </script>
+    <div class="top-bar">
+        <div class="menu-btn" onclick="toggleMenu()"><span></span><span></span><span></span></div>
+        <div class="logo">🚗 CarPT</div>
+        <div class="theme-half-circle" onclick="cycleTheme()" title="切换深浅模式">
+            <svg viewBox="0 0 24 24" width="20" height="20">
+                <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/>
+                <path d="M 12 3 A 9 9 0 0 0 12 21 Z" fill="currentColor"/>
+            </svg>
+        </div>
+    </div>
+    <div class="overlay" id="overlay" onclick="toggleMenu()"></div>
+    <div class="sidebar" id="sidebar">
+        <a href="/?tab=recent" class="menu-item {% if tab == 'recent' %}active{% endif %}">最新非置顶 (推荐)</a>
+        <a href="/?tab=official" class="menu-item {% if tab == 'official' %}active{% endif %}">全部种子 (含置顶)</a>
+        <a href="/?tab=account" class="menu-item {% if tab == 'account' %}active{% endif %}">我的帐号</a>
+    </div>
+
+    <!-- 🚀 qBittorrent 底部滑出式选择面板 -->
+    <div class="qbt-modal-mask" id="qbtMask" onclick="closeQbtModal()"></div>
+    <div class="qbt-sheet" id="qbtSheet">
+        <div class="qbt-sheet-header">
+            <div class="qbt-sheet-title" id="qbtSheetTitle">推送种子到 qBittorrent</div>
+            <div class="qbt-close" onclick="closeQbtModal()">✕</div>
+        </div>
+
+        <div class="qbt-sec-lbl">
+            <span>1. 选择目标 qBittorrent 节点</span>
+            <span id="qbtConnStatus" style="font-weight:normal; font-size:11px;"></span>
+        </div>
+        <div class="qbt-pills" id="qbtServerPills">
+            {% for sid, scfg in qbt_servers.items() %}
+            <div class="qbt-pill" data-srv="{{ sid }}" onclick="selectQbtServer('{{ sid }}')">{{ scfg.name }}</div>
+            {% endfor %}
+        </div>
+
+        <div class="qbt-sec-lbl">
+            <span>2. 选择分类 (自动同步所选节点)</span>
+            <span id="qbtCatPath" style="font-weight:normal; font-size:11px; max-width:55%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></span>
+        </div>
+        <div class="qbt-pills" id="qbtCatPills">
+            <div class="qbt-pill active" data-cat="" onclick="selectQbtCat('', '')">不设分类(默认路径)</div>
+        </div>
+
+        <div class="qbt-sec-lbl"><span>3. 附加标签 (可多选或手填，逗号分隔)</span></div>
+        <div class="qbt-pills" id="qbtTagPills"></div>
+        <input type="text" id="qbtCustomTags" class="qbt-input" placeholder="将发送的标签，如: 洗码" value="洗码">
+
+        <div class="qbt-actions">
+            <button class="qbt-submit-btn" id="qbtSubmitBtn" onclick="submitQbtPush()">🚀 立即推送到 qB</button>
+            <a id="qbtDirectBtn" href="#" class="qbt-direct-link">原文件</a>
+        </div>
+    </div>
+
+    <div class="container">
+        {% if tab in ['official', 'recent', 'search'] %}
+        <form class="global-search-container" action="/" method="GET">
+            <input type="hidden" name="tab" value="search">
+            <input type="text" name="q" class="search-input" placeholder="输入关键词搜 CarPT 全站..." value="{{ query }}">
+            <button type="submit" class="search-btn">🔍</button>
+        </form>
+        {% endif %}
+        {% if error %}<div class="alert-error">{{ error }}</div>{% endif %}
+        {% if tab == 'account' and user_info %}
+        <div class="account-box">
+            <div class="avatar">{{ user_info.username[:1] | upper }}</div>
+            <div style="font-size: 19px; font-weight: bold;">{{ user_info.username }}</div>
+            <div>
+                <span id="accountSignPill" class="sign-status-pill {% if sign_done %}done{% endif %}">
+                    {{ sign_msg }}
+                </span>
+            </div>
+            <div class="stat-grid">
+                <div><div class="stat-val">{{ user_info.bonus }}</div><div class="stat-lbl">魔力值</div></div>
+                <div><div class="stat-val">{{ user_info.ratio }}</div><div class="stat-lbl">分享率</div></div>
+                <div><div class="stat-val">{{ user_info.upload }}</div><div class="stat-lbl">总上传</div></div>
+                <div><div class="stat-val">{{ user_info.download }}</div><div class="stat-lbl">总下载</div></div>
+            </div>
+            <div style="margin-top: 18px; font-size: 12px; color: var(--text-sub);">
+                🕒 后台随机自动签到已启用 {% if next_sign %}(下次计划: {{ next_sign }}){% endif %}
+            </div>
+            <button id="signinBtn" class="btn-signin" onclick="manualSign()">🚗 立即手动签到</button>
+        </div>
+        {% elif tab != 'account' %}
+            <div id="torrent-list">
+            {% for item in torrents %}
+            <div class="list-item" id="item-{{ item.id }}">
+                <div class="poster-wrapper" id="pw-{{ item.id }}">
+                    {% set needs_lazy = not item.img %}
+                    <img class="poster {% if needs_lazy %}lazy-load{% endif %}" 
+                         src="{{ item.img if item.img else 'data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'100\\' height=\\'140\\'><rect width=\\'100%\\' height=\\'100%\\' fill=\\'%23e6e6e6\\'/><text x=\\'50%\\' y=\\'50%\\' fill=\\'%23999\\' font-size=\\'12\\' text-anchor=\\'middle\\' dominant-baseline=\\'middle\\'>加载海报</text></svg>' }}" 
+                         {% if needs_lazy %}data-tid="{{ item.id }}"{% endif %} referrerpolicy="no-referrer" alt="海报" onclick="window.open('{{ item.link }}', '_blank')">
+                    {% if 'FREE' in item.tags|join(' ')|upper %}<div class="tag-free">FREE</div>{% endif %}
+                </div>
+                <div class="info">
+                    <a class="title" href="{{ item.link }}" target="_blank">{{ item.title }}</a>
+                    <div class="subtitle" id="sub-{{ item.id }}">{{ item.subtitle }}</div>
+                    <div class="stats-and-download">
+                        <div class="stats-row">
+                            <span class="stat-item" id="size-{{ item.id }}">📄 {{ item.size }}</span>
+                            <span class="stat-item"><span class="seed-icon">▲</span> <span id="seed-{{ item.id }}">{{ item.seeders }}</span></span>
+                            <span class="stat-item"><span class="leech-icon">▼</span> <span id="leech-{{ item.id }}">{{ item.leechers }}</span></span>
+                            <span id="group-{{ item.id }}" style="display:inline-flex;">
+                            {% if item.group %}
+                                {% if item.group|upper == 'CARPT' %}<span class="badge-carpt">💎 CarPT</span>
+                                {% elif item.group|upper in ['UB', 'US'] %}<span class="badge-ubweb">🔥 {{ item.group|upper }}</span>
+                                {% else %}<span class="badge-group">{{ item.group }}</span>{% endif %}
+                            {% endif %}
+                            </span>
+                        </div>
+                        <button type="button" class="download-btn" data-tid="{{ item.id }}" data-title="{{ item.title|e }}" data-grp="{{ item.group|e }}" onclick="openQbtFromBtn(this)">推送</button>
+                    </div>
+                    <div class="tags-wrapper" id="tags-{{ item.id }}">
+                        <div class="tags-top">
+                            {% for tag in item.top_pri %}<span class="badge-tech">{{ tag }}</span>{% endfor %}
+                            {% for tag in item.top_sec %}<span class="badge-tech secondary-tag">{{ tag }}</span>{% endfor %}
+                        </div>
+                        <div class="tags-bottom">
+                            {% if item.time_tag %}<span class="badge-discount" id="timetag-{{ item.id }}">{{ item.time_tag }}</span>{% endif %}
+                            {% if item.clock_tag %}<span class="badge" id="clock-{{ item.id }}" style="background:#64748b;">{{ item.clock_tag }}</span>{% endif %}
+                            {% for tag in item.bot_disc %}
+                                {% if tag|upper in ['H&R', 'HR'] %}<span class="badge-hr">H&amp;R</span>
+                                {% else %}<span class="badge-discount">{{ tag }}</span>{% endif %}
+                            {% endfor %}
+                            {% for tag in item.bot_pri %}<span class="badge">{{ tag }}</span>{% endfor %}
+                            {% for tag in item.bot_sec %}<span class="badge-lang secondary-tag">{{ tag }}</span>{% endfor %}
+                            {% if item.top_sec|length > 0 or item.bot_sec|length > 0 %}<span class="badge-toggle" onclick="toggleTags(this)">... ▾</span>{% endif %}
+                        </div>
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+            </div>
+            {% if not error %}
+                <div id="load-btn" class="load-more" onclick="loadNext()">👇 点击加载第 {{ next_page }} 页 👇</div>
+            {% endif %}
+        {% endif %}
+    </div>
+    <script>
+        let currentPushTid = null;
+        let currentQbtServer = localStorage.getItem('carpt_qbt_srv') || '177';
+        let currentQbtCat = localStorage.getItem('carpt_qbt_cat_' + currentQbtServer) || '';
+
+        function openQbtFromBtn(btn) {
+            openQbtModal(btn.getAttribute('data-tid'), btn.getAttribute('data-title'), btn.getAttribute('data-grp'));
+        }
+
+        function openQbtModal(tid, title, grp) {
+            currentPushTid = tid;
+            document.getElementById('qbtSheetTitle').innerText = title || ('种子 #' + tid);
+            document.getElementById('qbtDirectBtn').href = '/download/' + tid;
+            document.getElementById('qbtCustomTags').value = '洗码';
+
+            document.getElementById('qbtMask').classList.add('open');
+            document.getElementById('qbtSheet').classList.add('open');
+            selectQbtServer(currentQbtServer);
+        }
+
+        function closeQbtModal() {
+            document.getElementById('qbtMask').classList.remove('open');
+            document.getElementById('qbtSheet').classList.remove('open');
+        }
+
+        function selectQbtServer(srvId) {
+            currentQbtServer = srvId;
+            localStorage.setItem('carpt_qbt_srv', srvId);
+            currentQbtCat = localStorage.getItem('carpt_qbt_cat_' + srvId) || '';
+
+            document.querySelectorAll('#qbtServerPills .qbt-pill').forEach(el => {
+                el.classList.toggle('active', el.getAttribute('data-srv') === srvId);
+            });
+
+            const statusEl = document.getElementById('qbtConnStatus');
+            const catBox = document.getElementById('qbtCatPills');
+            const tagBox = document.getElementById('qbtTagPills');
+            statusEl.innerText = '正在读取节点配置...';
+            statusEl.style.color = '#64748b';
+
+            fetch('/api/qbt/meta?server=' + encodeURIComponent(srvId))
+                .then(r => r.json())
+                .then(d => {
+                    if (!d.ok) {
+                        statusEl.innerText = '⚠️ ' + d.msg;
+                        statusEl.style.color = '#ef4444';
+                        return;
+                    }
+                    statusEl.innerText = '🟢 在线 (' + d.version + ')';
+                    statusEl.style.color = '#16a34a';
+
+                    let catHtml = `<div class="qbt-pill ${currentQbtCat === '' ? 'active' : ''}" data-cat="" onclick="selectQbtCat('', '')">不设分类(默认)</div>`;
+                    let matchedPath = '';
+                    (d.categories || []).forEach(c => {
+                        const isAct = (c.name === currentQbtCat);
+                        if (isAct) matchedPath = c.savePath || '';
+                        catHtml += `<div class="qbt-pill ${isAct ? 'active' : ''}" data-cat="${c.name}" onclick="selectQbtCat('${c.name}', '${c.savePath || ''}')">📁 ${c.name}</div>`;
+                    });
+                    catBox.innerHTML = catHtml;
+                    document.getElementById('qbtCatPath').innerText = matchedPath ? ('路径: ' + matchedPath) : '';
+
+                    let tagHtml = '';
+                    (d.tags || []).forEach(t => {
+                        tagHtml += `<div class="qbt-pill" onclick="toggleInputTag('${t}')">🏷️ ${t}</div>`;
+                    });
+                    tagBox.innerHTML = tagHtml;
+                })
+                .catch(e => {
+                    statusEl.innerText = '❌ 连接节点失败';
+                    statusEl.style.color = '#ef4444';
+                });
+        }
+
+        function selectQbtCat(catName, savePath) {
+            currentQbtCat = catName;
+            localStorage.setItem('carpt_qbt_cat_' + currentQbtServer, catName);
+            document.querySelectorAll('#qbtCatPills .qbt-pill').forEach(el => {
+                el.classList.toggle('active', el.getAttribute('data-cat') === catName);
+            });
+            document.getElementById('qbtCatPath').innerText = savePath ? ('路径: ' + savePath) : '';
+        }
+
+        function toggleInputTag(tag) {
+            const inp = document.getElementById('qbtCustomTags');
+            let arr = inp.value.split(',').map(s => s.trim()).filter(Boolean);
+            if (arr.includes(tag)) arr = arr.filter(x => x !== tag);
+            else arr.push(tag);
+            inp.value = arr.join(', ');
+        }
+
+        function submitQbtPush() {
+            if (!currentPushTid) return;
+            const btn = document.getElementById('qbtSubmitBtn');
+            const tags = document.getElementById('qbtCustomTags').value.trim();
+            btn.innerText = '正在抓取种子并推送...';
+            btn.disabled = true;
+
+            fetch('/api/qbt/push', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    tid: currentPushTid,
+                    server: currentQbtServer,
+                    category: currentQbtCat,
+                    tags: tags
+                })
+            }).then(r => r.json()).then(d => {
+                btn.disabled = false;
+                btn.innerText = '🚀 立即推送到 qB';
+                if (d.ok) {
+                    closeQbtModal();
+                    alert('✅ ' + d.msg);
+                } else {
+                    alert('❌ ' + d.msg);
+                }
+            }).catch(e => {
+                btn.disabled = false;
+                btn.innerText = '🚀 立即推送到 qB';
+                alert('❌ 请求异常');
+            });
+        }
+
+        function renderGroupBadge(g) {
+            if (!g) return '';
+            const gu = g.toUpperCase();
+            if (gu === 'CARPT') return `<span class="badge-carpt">💎 CarPT</span>`;
+            if (gu === 'UB' || gu === 'US') return `<span class="badge-ubweb">🔥 ${gu}</span>`;
+            return `<span class="badge-group">${g}</span>`;
+        }
+
+        document.addEventListener("DOMContentLoaded", function() {
+            if ('IntersectionObserver' in window) {
+                window.lazyObserver = new IntersectionObserver((entries, obs) => {
+                    entries.forEach(entry => {
+                        if (entry.isIntersecting) {
+                            const img = entry.target;
+                            const tid = img.getAttribute('data-tid');
+                            if (tid) {
+                                fetch('/api/extra/' + tid).then(r => r.json()).then(data => {
+                                    img.src = data.img || "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='140'><rect width='100%' height='100%' fill='%23f4f4f5'/><text x='50%' y='50%' fill='%23a1a1aa' font-size='12' text-anchor='middle' dominant-baseline='middle'>暂无海报</text></svg>";
+                                    img.classList.remove('lazy-load');
+                                    if (data.subtitle) {
+                                        const sb = document.getElementById('sub-' + tid);
+                                        if (sb && !sb.innerText.trim()) sb.innerText = data.subtitle;
+                                    }
+                                }).catch(e => {});
+                                img.removeAttribute('data-tid');
+                                obs.unobserve(img);
+                            }
+                        }
+                    });
+                }, { rootMargin: "300px" });
+                document.querySelectorAll('.lazy-load').forEach(img => window.lazyObserver.observe(img));
+            }
+        });
+
+        let currentPage = {{ next_page }};
+        let isLoading = false;
+        function loadNext() {
+            if(isLoading) return;
+            const btn = document.getElementById('load-btn');
+            isLoading = true;
+            btn.innerText = `正在拉取第 ${currentPage} 页...`;
+            const p = new URLSearchParams(window.location.search);
+            fetch(`/api/load_more?tab=${p.get('tab')||'recent'}&q=${encodeURIComponent(p.get('q')||'')}&page=${currentPage}`)
+                .then(r => r.json()).then(data => {
+                    currentPage = data.next_page; isLoading = false;
+                    if (data.error) { btn.innerText = data.error; return; }
+                    if (data.raw_count === 0) { btn.innerText = "数据已全部加载完毕"; btn.onclick = null; return; }
+                    const list = document.getElementById('torrent-list');
+                    data.torrents.forEach(item => {
+                        let tTop = '', tBot = '';
+                        item.top_pri.forEach(t => tTop += `<span class="badge-tech">${t}</span>`);
+                        item.top_sec.forEach(t => tTop += `<span class="badge-tech secondary-tag">${t}</span>`);
+                        if (item.time_tag) tBot += `<span class="badge-discount">${item.time_tag}</span>`;
+                        if (item.clock_tag) tBot += `<span class="badge" style="background:#64748b;">${item.clock_tag}</span>`;
+                        item.bot_disc.forEach(t => {
+                            if (t.toUpperCase() === 'H&R' || t.toUpperCase() === 'HR') tBot += `<span class="badge-hr">H&amp;R</span>`;
+                            else tBot += `<span class="badge-discount">${t}</span>`;
+                        });
+                        item.bot_pri.forEach(t => tBot += `<span class="badge">${t}</span>`);
+                        item.bot_sec.forEach(t => tBot += `<span class="badge-lang secondary-tag">${t}</span>`);
+                        if (item.top_sec.length || item.bot_sec.length) tBot += `<span class="badge-toggle" onclick="toggleTags(this)">... ▾</span>`;
+                        let grp = renderGroupBadge(item.group);
+                        let free = item.tags.join(' ').toUpperCase().includes('FREE') ? `<div class="tag-free">FREE</div>` : '';
+                        let img = item.img || "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='140'><rect width='100%' height='100%' fill='%23e6e6e6'/><text x='50%' y='50%' fill='%23a1a1aa' font-size='12' text-anchor='middle' dominant-baseline='middle'>加载海报</text></svg>";
+                        const safeTitle = (item.title || '').replace(/"/g, '&quot;');
+                        list.insertAdjacentHTML('beforeend', `<div class="list-item" id="item-${item.id}"><div class="poster-wrapper" id="pw-${item.id}"><img class="poster ${!item.img?'lazy-load':''}" src="${img}" ${!item.img?`data-tid="${item.id}"`:''} referrerpolicy="no-referrer" onclick="window.open('${item.link}', '_blank')">${free}</div><div class="info"><a class="title" href="${item.link}" target="_blank">${item.title}</a><div class="subtitle" id="sub-${item.id}">${item.subtitle||''}</div><div class="stats-and-download"><div class="stats-row"><span class="stat-item" id="size-${item.id}">📄 ${item.size}</span><span class="stat-item"><span class="seed-icon">▲</span> <span id="seed-${item.id}">${item.seeders}</span></span><span class="stat-item"><span class="leech-icon">▼</span> <span id="leech-${item.id}">${item.leechers}</span></span><span id="group-${item.id}" style="display:inline-flex;">${grp}</span></div><button type="button" class="download-btn" data-tid="${item.id}" data-title="${safeTitle}" data-grp="${item.group||''}" onclick="openQbtFromBtn(this)">推送</button></div><div class="tags-wrapper" id="tags-${item.id}"><div class="tags-top">${tTop}</div><div class="tags-bottom">${tBot}</div></div></div></div>`);
+                    });
+                    document.querySelectorAll('.lazy-load:not([data-observed])').forEach(img => { img.setAttribute('data-observed', '1'); if(window.lazyObserver) window.lazyObserver.observe(img); });
+                    btn.innerText = `👇 点击加载第 ${currentPage} 页 👇`;
+                }).catch(e => { isLoading = false; btn.innerText = "点击重试"; });
+        }
+    </script>
+</body>
+</html>
+"""
+
+def process_torrent_tags(item):
+    tpri, tsec, bdisc, bpri, bsec = sort_tags(item['tags'])
+    item['time_tag'], item['clock_tag'] = "", ""
+    for arr in [tpri, tsec, bdisc, bpri, bsec]:
+        for t in list(arr):
+            if '剩余' in t: item['time_tag'] = t; arr.remove(t)
+            elif '🕒' in t: item['clock_tag'] = t; arr.remove(t)
+    item['top_pri'], item['top_sec'], item['bot_disc'], item['bot_pri'], item['bot_sec'] = tpri, tsec, bdisc, bpri, bsec
+
+@app.route('/')
+def index():
+    tab, query = request.args.get('tab', 'recent'), request.args.get('q', '')
+    torrents, user_info, error_msg = [], {}, None
+    today = datetime.date.today().isoformat()
+    sign_done = (AUTO_SIGN_DATE == today)
+    
+    try:
+        if tab == 'account':
+            user_info = parse_user_account()
+            sign_done = (AUTO_SIGN_DATE == today)
+        else:
+            torrents, error_msg, _ = parse_torrents_page(set(), is_search=(tab=='search'), skip_sticky=(tab=='recent'), page=0, query=query)
+            if torrents:
+                for item in torrents: process_torrent_tags(item)
+            else: torrents = []
+    except Exception as e:
+        error_msg = f"服务器内部错误: {str(e)}"
+    return render_template_string(
+        HTML_TEMPLATE, tab=tab, query=query, torrents=torrents, 
+        user_info=user_info, error=error_msg, next_page=1,
+        sign_done=sign_done, sign_msg=(f"✅ {AUTO_SIGN_MSG}" if sign_done else "⏳ 今日待自动签到"),
+        next_sign=NEXT_SIGN_TIME, qbt_servers=QBT_SERVERS
+    )
+
+@app.route('/api/qbt/meta')
+def api_qbt_meta():
+    srv_id = request.args.get('server', '177')
+    sess, base_url, err = get_qbt_session(srv_id)
+    if err:
+        return jsonify({"ok": False, "msg": err})
+    try:
+        ver_r = sess.get(f"{base_url}/api/v2/app/version", timeout=4)
+        cats_r = sess.get(f"{base_url}/api/v2/torrents/categories", timeout=4)
+        tags_r = sess.get(f"{base_url}/api/v2/torrents/tags", timeout=4)
+
+        cats_dict = cats_r.json() if cats_r.status_code == 200 else {}
+        categories = [{"name": k, "savePath": v.get("savePath", "")} for k, v in cats_dict.items()]
+        tags = tags_r.json() if tags_r.status_code == 200 else []
+        return jsonify({
+            "ok": True,
+            "version": ver_r.text.strip(),
+            "categories": categories,
+            "tags": tags
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"读取节点元数据失败: {str(e)}"})
+
+@app.route('/api/qbt/push', methods=['POST'])
+def api_qbt_push():
+    data = request.get_json(force=True)
+    tid = data.get('tid')
+    srv_id = data.get('server', '177')
+    category = data.get('category', '').strip()
+    tags = data.get('tags', '').strip()
+
+    if not tid:
+        return jsonify({"ok": False, "msg": "缺少种子 ID"})
+
+    sess, base_url, err = get_qbt_session(srv_id)
+    if err:
+        return jsonify({"ok": False, "msg": err})
+
+    try:
+        dl_r = HTTP_SESSION.get(f"{BASE_URL}/download.php?id={tid}", headers=HEADERS, proxies=PROXIES)
+        if dl_r.status_code != 200 or (b"announce" not in dl_r.content[:200] and b"info" not in dl_r.content[:200]):
+            return jsonify({"ok": False, "msg": "从 CarPT 获取种子失败，请检查 Cookie 是否有效"})
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"从 CarPT 下载种子失败: {str(e)}"})
+
+    try:
+        form_data = {}
+        if category: form_data['category'] = category
+        if tags: form_data['tags'] = tags
+
+        files = {
+            'torrents': (f'CarPT_{tid}.torrent', dl_r.content, 'application/x-bittorrent')
+        }
+        push_r = sess.post(f"{base_url}/api/v2/torrents/add", data=form_data, files=files, timeout=10)
+        res_txt = push_r.text.strip()
+        if push_r.status_code == 200 and ("Ok." in res_txt or '"success_count":1' in res_txt.replace(" ", "") or "added_torrent_ids" in res_txt):
+            srv_name = QBT_SERVERS[srv_id]['name']
+            cat_info = f" [分类: {category}]" if category else ""
+            return jsonify({"ok": True, "msg": f"已成功推送到 {srv_name}{cat_info}！"})
+        return jsonify({"ok": False, "msg": f"qB 推送未成功: {res_txt}"})
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"推送到 qB 失败: {str(e)}"})
+
+@app.route('/api/load_more')
+def api_load_more():
+    tab, query, page = request.args.get('tab', 'recent'), request.args.get('q', ''), int(request.args.get('page', 1))
+    torrents, err, raw_count = parse_torrents_page(set(), is_search=(tab=='search'), skip_sticky=(tab=='recent'), page=page, query=query)
+    if torrents:
+        for item in torrents: process_torrent_tags(item)
+    return jsonify({"torrents": torrents or [], "next_page": page + 1, "raw_count": raw_count, "error": err})
+
+@app.route('/api/extra/<int:tid>')
+def api_extra(tid):
+    img_src, size, extra_tags, release_group, sub_text = fetch_details_info(tid)
+    dummy = {'tags': list(extra_tags)}
+    process_torrent_tags(dummy)
+    return jsonify({ 
+        "img": img_src, "size": size, "subtitle": sub_text, "tags": extra_tags, 
+        "top_pri": dummy['top_pri'], "top_sec": dummy['top_sec'], 
+        "bot_disc": dummy['bot_disc'], "bot_pri": dummy['bot_pri'], 
+        "bot_sec": dummy['bot_sec'], "time_tag": dummy['time_tag'],
+        "clock_tag": dummy['clock_tag'], "group": release_group 
+    })
+
+@app.route('/api/signin')
+def api_signin():
+    ok, msg = do_attendance()
+    return jsonify({
+        "ok": ok, 
+        "msg": msg, 
+        "status": f"✅ {AUTO_SIGN_MSG}" if ok else "⚠️ 签到失败",
+        "next_time": NEXT_SIGN_TIME
+    })
+
+@app.route('/download/<int:tid>')
+def download_torrent(tid):
+    try:
+        r = HTTP_SESSION.get(f"{BASE_URL}/download.php?id={tid}", headers=HEADERS, proxies=PROXIES)
+        return Response(r.content, mimetype="application/x-bittorrent", headers={"Content-Disposition": f"attachment;filename=CarPT_{tid}.torrent"})
+    except Exception as e:
+        return f"请求出错: {str(e)}"
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5057)
+```

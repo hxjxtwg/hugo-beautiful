@@ -219,7 +219,32 @@ rm $PREFIX/tmp/189_mount_status.json
 ```
 所以别慌，它是在后台的系统目录里默默运转的“幽灵账本”，不跟你日常的代码文件抢地盘！
 
-### 三、qbt_delivery.py
+### 三、Web UI
+
+1.一键搞定 VueTorrent 部署
+
+```
+pkg install wget unzip -y
+cd ~
+wget https://github.com/VueTorrent/VueTorrent/releases/latest/download/vuetorrent.zip
+unzip -o vuetorrent.zip
+rm vuetorrent.zip
+echo "部署完成！你的备用 Web UI 路径是： /data/data/com.termux/files/home/vuetorrent"
+```
+2.在原版 qBT 网页中启用
+
+用浏览器打开你现在的 qBT 网页端。
+
+点击顶部的 工具 (Tools) -> 选项 (Options) -> Web UI。
+
+往下划，勾选 “使用备用 Web UI (Use alternative Web UI)”。
+
+在下面的“文件路径”框里，精准填入这串绝对路径：
+/data/data/com.termux/files/home/vuetorrent
+
+滑到最下面点击 保存 (Save)
+
+### 四、qbt_delivery.py
 
 ```
 pip install httpx

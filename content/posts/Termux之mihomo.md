@@ -123,6 +123,10 @@ cat << 'PTRULES' > pt_rules.txt
   - DOMAIN-KEYWORD,m-team,DIRECT
   - DOMAIN-KEYWORD,longpt,DIRECT
   - DOMAIN-KEYWORD,baozi,DIRECT
+  - DOMAIN-KEYWORD,btschool,DIRECT
+  - DOMAIN-KEYWORD,zmpt,DIRECT
+  - DOMAIN-KEYWORD,cspt,DIRECT
+  - DOMAIN-KEYWORD,tangpt,DIRECT
   - AND,((IN-NAME,bt-port),(DST-PORT,80)),DIRECT
   - AND,((IN-NAME,bt-port),(DST-PORT,443)),DIRECT
   - AND,((IN-NAME,bt-port),(DST-PORT,2710)),DIRECT
@@ -232,3 +236,23 @@ EOF
 ```
 pm2 env 4 | grep -i proxy
 ```
+### 四、高频调试一触发就撞锁解决办法
+彻底根治方法（只改 1 行 ~/.bashrc，不动 PM2）
+不需要删掉自启功能，只需给 ~/.bashrc 第 2 行的 pm2 resurrect 加上一把“防重复检测”：只有后台真没检测到 PM2 运行时才执行恢复，已经在跑就直接跳过。
+
+1.给第 2 行加上防重判断
+```
+sed -i 's/^pm2 resurrect$/pgrep -f "PM2.*God Daemon" >\/dev\/null || pm2 resurrect/' ~/.bashrc
+```
+验证： 运行 head -n 5 ~/.bashrc，确认第 2 行已变成：
+```
+pgrep -f "PM2.*God Daemon" >/dev/null || pm2 resurrect
+```
+（如果那 4 台 Termux 手机的 ~/.bashrc 都是同一套配置，另外 3 台也可以顺手执行这一句，一劳永逸。）
+
+2.（可选）把重启计数器清零，方便以后观察
+这条命令不会重启、也不会删除任何服务，只是把 pm2 list 里那几个刺眼的 2165、111... 重启次数归零
+```
+pm2 reset all
+```
+验证： 之后再开新的 VSCode 终端或重连 SSH，敲 pm2 list 观察，所有服务的重启次数（↺）都会稳稳保持在 0，不再反复抽风。
