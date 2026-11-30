@@ -234,3 +234,38 @@ pm2 list
 
 💡 这个方法最爽的地方在于：
 以后你不管加多少个服务，只需要在 VS Code 里打开 ecosystem.config.js 这个文件加上几行代码。遇到任何 PM2 抽风崩溃，你直接 rm -rf ~/.pm2 删光，然后重新 pm2 start ecosystem.config.js，所有服务一秒钟满血复活！这才是真正的服务器管理艺术！快去试试！
+
+9.安卓系统的“32 个子进程上限（幻影进程杀手）
+
+手机与电脑数据线连接，并开启开发者模式。
+
+9.1解锁手机并点同意授权
+点亮并解锁手机屏幕，在弹出的“允许 USB 调试吗？”提示框中，勾选 “一律允许使用这台计算机进行调试”，然后点 “允许”。
+验证：在当前电脑命令行窗口执行：
+```
+adb devices
+```
+设备编号后面显示 device（不再是 unauthorized），即表示授权通过。
+
+9.2如果手机屏幕没弹出授权框，重触发弹窗
+在电脑窗口依次执行重启 ADB 服务：
+```
+adb kill-server
+adb devices
+```
+若仍未弹窗，拔插一次数据线，或下拉手机通知栏把 USB 连接模式切为 “传输文件”（部分机型需在开发者选项里点一下 “撤销 USB 调试授权” 后重插线）。
+验证：手机弹出授权框并点击“允许”后，执行 adb devices 确认状态已变为 device。
+
+9.3执行单行解锁命令（同时设置上限 + 关闭底层监控开关）
+复制下面这一整行粘贴运行：
+```
+adb shell "/system/bin/device_config set_sync_disabled_for_tests persistent; /system/bin/device_config put activity_manager max_phantom_processes 2147483647; settings put global settings_enable_monitor_phantom_procs false"
+```
+验证：回车后秒过、没有任何报错文字并回到 D:\Tools\platform-tools>，即表示写入完成。
+
+9.4核验是否生效
+接着复制运行下面这行查询命令：
+```
+adb shell "/system/bin/dumpsys activity settings | grep max_phantom_processes; settings get global settings_enable_monitor_phantom_procs"
+```
+验证：屏幕输出 max_phantom_processes=2147483647 和 false，即说明彻底生效，直接拔掉数据线即可（重启手机也不会失效）。

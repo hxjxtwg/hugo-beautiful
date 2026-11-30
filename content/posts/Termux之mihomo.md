@@ -86,19 +86,26 @@ cat << 'EOF' > ~/.config/mihomo/upsub.sh
 #!/bin/bash
 cd ~/.config/mihomo
 
-echo "1. 正在拉取订阅..."
-curl -s -A "clash.meta" -o temp_sub.yaml "https://sub.hxjx.hidns.co/xu"
+# 1. 预先清理可能残留的历史临时文件
+rm -f temp_sub.yaml
 
-if ! grep -q "proxies:" temp_sub.yaml; then
-    echo "❌ 严重错误：未获取到有效配置，已拦截！"
-    rm temp_sub.yaml
+echo "1. 正在拉取订阅..."
+# 增加超时限制(5秒连不上或15秒下不完就断开)与3次重试机制，防止脚本卡死
+curl --connect-timeout 5 --max-time 15 --retry 3 -s -A "clash.meta" -o temp_sub.yaml "https://sub.hxjx.hidns.co/xu"
+
+# 2. 极其严格的文件有效性校验：文件必须存在、非空，且必须包含 proxies:
+if [ ! -s temp_sub.yaml ] || ! grep -q "proxies:" temp_sub.yaml; then
+    echo "❌ 严重错误：下载失败或未获取到有效配置，已拦截！保持昨天的配置继续运行。"
+    rm -f temp_sub.yaml
     exit 1
 fi
 
+# 校验通过，安全处理文件
 sed -i '/^external-controller:/d' temp_sub.yaml
 sed -i '/^secret:/d' temp_sub.yaml
 
 echo "2. 写入监听端口与嗅探模块..."
+# 【修复缩进】严格对齐 YAML 的 2 空格缩进
 cat << 'INJECT' > config.yaml
 external-controller: '0.0.0.0:9090'
 secret: 'xxsky1127'
@@ -118,6 +125,7 @@ listeners:
 INJECT
 
 echo "3. 物理注入 Mihomo 专属高级规则 (避开云端转换破坏)..."
+# 【修复缩进】规则列表必须缩进 2 个空格，否则会破坏源配置的 YAML 树形结构
 cat << 'PTRULES' > pt_rules.txt
   - DOMAIN-KEYWORD,tracker,DIRECT
   - DOMAIN-KEYWORD,m-team,DIRECT
@@ -127,19 +135,24 @@ cat << 'PTRULES' > pt_rules.txt
   - DOMAIN-KEYWORD,zmpt,DIRECT
   - DOMAIN-KEYWORD,cspt,DIRECT
   - DOMAIN-KEYWORD,tangpt,DIRECT
+  - DOMAIN-KEYWORD,carpt,DIRECT
   - AND,((IN-NAME,bt-port),(DST-PORT,80)),DIRECT
   - AND,((IN-NAME,bt-port),(DST-PORT,443)),DIRECT
   - AND,((IN-NAME,bt-port),(DST-PORT,2710)),DIRECT
   - IN-NAME,bt-port,🔮 专用选择
 PTRULES
 
+# 将修复好缩进的规则插回源配置
 sed -i '/^rules:/r pt_rules.txt' temp_sub.yaml
-rm pt_rules.txt
+rm -f pt_rules.txt
 
+# 合并并清理
 cat temp_sub.yaml >> config.yaml
-rm temp_sub.yaml
+rm -f temp_sub.yaml
+
+# 重启内核
 pm2 restart mihomo-core
-echo "🎉 更新成功，Mihomo 底层完美接管！"
+echo "🎉 更新成功，Mihomo 底层完美接管，PT直连规则已生效！"
 EOF
 ```
 第二步：赋予脚本执行权限

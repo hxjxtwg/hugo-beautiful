@@ -1943,8 +1943,8 @@ def scan_local_dropbox(specific_dir=None):
                     show_folder_name = part.strip()
                     break
 
-            clean_show_name = re.sub(r'\s*\(\d{4}\)', '', show_folder_name)
-            clean_show_name = re.sub(r'(?i)[_\-\s]*(HQ|IQ|DV|4K|1080[pP]|720[pP]|2160[pP]|WEB-DL|HDR|SDR|H265|x265|BluRay|Remux)[_\-\s]*', '', clean_show_name)
+            clean_show_name = re.sub(r'\s*[\(（\[\{](?:19\d{2}|20\d{2})[\)）\]\}].*$', '', show_folder_name)
+            clean_show_name = re.sub(r'(?i)(?<![A-Za-z0-9])(HDRVivid|HDR10\+|HDR10|HDDR|HDR|HFR|HDV|HHQ|HQ|IQ|DoVi|DV|Prue|4K|2160p|1080p|720p|WEB-DL|SDR|H265|x265|BluRay|Remux)(?![A-Za-z0-9])', '', clean_show_name)
             clean_show_name = re.sub(r'[-_\s]+$', '', clean_show_name).strip()
 
             current_ym = datetime.now().strftime("%Y%m")

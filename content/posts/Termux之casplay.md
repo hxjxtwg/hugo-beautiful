@@ -126,7 +126,7 @@ def clean_show_name(raw_name):
     # 1. 遇到年份(兼容中英文括号/方括号)，一刀斩断后面所有内容(含版本标签、[tmdbid-xxx]等)
     name = re.split(r'\s*[\(（\[\{](?:19\d{2}|20\d{2})[\)）\]\}]', str(raw_name))[0]
     # 2. 兜底清理无年份时的常见画质标签（严格双边界 \b，绝不再误切出残余字母）
-    name = re.sub(r'(?i)\b(HDRVivid|HDR10\+|HDR10|HFR|HQ|IQ|HDR|SDR|DV|DoVi|HDV|4K|2160p|1080p|720p)\b', '', name)
+    name = re.sub(r'(?i)\b(HDRVivid|HDR10\+|HDR10|HFR|HQ|IQ|HDR|SDR|DV|DoVi|HDV|HDDR|HHQ|Prue|4K|2160p|1080p|720p)\b', '', name)
     name = re.sub(r'[《》]', '', name).strip()
     return name or "未知剧集"
     
@@ -243,7 +243,12 @@ DEFAULT_CONFIG = {
     "pushplus_token": "",
     "tg_bot_token": "",
     "tg_chat_id": "",
-    "tg_proxy": "http://127.0.0.1:7890"
+    "tg_proxy": "http://127.0.0.1:7890",
+    "reg_enabled": "true",
+    "reg_template_user": "",
+    "reg_max_users": 20,
+    "reg_stream_limit": 2,
+    "reg_emby_url": ""
 }
 
 EMBY_HOST = "http://127.0.0.1:8096"
@@ -255,12 +260,74 @@ app_302 = Flask('nginx_302_5001')
 
 upload_cache = {}
 active_cleanup_tasks = set()  # 👈 新增：记录正在倒计时的清理任务，防重复开线程
+playback_tickets = {}  # 👈 新增：单集点播通行证 {item_id: expire_timestamp}
 native_link_cache = {}
 iso_meta_cache = {}     
 iso_scan_locks = {}     
 media_resolve_locks = {}  
 cache_lock = threading.Lock()
 print_throttle_cache = {} 
+md5_play_meta = {}       # 记录 {f_md5: {'item_id': ..., 'orig_name': ...}} 供续命与重连刷缓存使用
+cached_emby_api_key = "" # 自动从播放请求中捕获 Emby API Key，免硬编码
+
+def _capture_emby_key_from_request():
+    global cached_emby_api_key
+    key = (
+        request.args.get('api_key')
+        or request.args.get('X-Emby-Token')
+        or request.headers.get('X-Emby-Token')
+        or request.headers.get('X-MediaBrowser-Token')
+        or ''
+    ).strip()
+    if not key:
+        auth_hdr = request.headers.get('X-Emby-Authorization') or request.headers.get('Authorization') or ''
+        m = re.search(r'Token="([^"]+)"', auth_hdr, re.IGNORECASE)
+        if m:
+            key = m.group(1).strip()
+    if key:
+        cached_emby_api_key = key
+    return key
+
+def _get_any_emby_api_key():
+    g = globals()
+    for k in ('API_KEY_LINUX', 'API_KEY_APP', 'EMBY_API_KEY', 'EMBY_LINUX_API_KEY', 'EMBY_KEY', 'EMBY_TOKEN'):
+        if isinstance(g.get(k), str) and g[k].strip():
+            return g[k].strip()
+    if cached_emby_api_key:
+        return cached_emby_api_key
+    try:
+        cfg = read_config()
+        for k, v in cfg.items():
+            if 'emby' in k.lower() and ('key' in k.lower() or 'token' in k.lower()) and isinstance(v, str) and v.strip():
+                return v.strip()
+    except:
+        pass
+    return ''
+
+def is_emby_playing(item_id=None, match_name=None):
+    """本地查询 Emby /Sessions，确认指定剧集是否仍在播放或暂停中"""
+    api_key = _get_any_emby_api_key()
+    if not api_key:
+        return False
+    try:
+        sess = globals().get('emby_session', requests)
+        res = sess.get(f"{EMBY_HOST}/emby/Sessions?api_key={api_key}", timeout=3)
+        if res.status_code != 200:
+            return False
+        target_id = str(item_id).strip() if item_id else ''
+        target_stem = os.path.splitext(str(match_name))[0].lower() if match_name else ''
+        for s in res.json():
+            np = s.get('NowPlayingItem')
+            if not isinstance(np, dict):
+                continue
+            if target_id and str(np.get('Id', '')) == target_id:
+                return True
+            np_path = str(np.get('Path', '')).lower()
+            if target_stem and len(target_stem) >= 6 and target_stem in np_path:
+                return True
+    except:
+        pass
+    return False
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_DIR = os.path.join(BASE_DIR, "db")
@@ -313,7 +380,9 @@ def dispatch_log(log_entry):
         "[自愈成功]",
         "[自愈启动]",
         "[自愈失败]",
-        "[票据过期]"
+        "[票据过期]",
+        "[清理续命]",
+        "[重连刷新]"
     ]
 
     # 2. 强行排除【STRM 生成与洗码操作】（防止被带进下窗口）
@@ -510,35 +579,75 @@ def refresh_account_logic(slot_idx, cfg):
 # 🧹 全量清空逻辑
 # ==========================================
 def force_clear_all_worker():
-    logger.info("[全量清理] 开始横扫天翼云矩阵...")
+    logger.info("[全量清理] 🧹 开始彻底横扫 189 四核矩阵（临时目录 + 回收站双清）...")
     cfg = read_config()
-    with cache_lock: upload_cache.clear()
-    
+    with cache_lock:
+        upload_cache.clear()
+        md5_play_meta.clear()
+
     for i, acc in enumerate(cfg.get('accounts', [])):
-        fam_id = acc.get('family_id')
-        fold_id = acc.get('family_folder_id')
-        per_id = acc.get('personal_folder_id')
-        sk = acc.get('session_key')
-        cookie = acc.get('cookie')
-        
+        fam_id = (acc.get('family_id') or '').strip()
+        fold_id = (acc.get('family_folder_id') or '').strip()
+        per_id = (acc.get('personal_folder_id') or '').strip()
+        sk = (acc.get('session_key') or '').strip()
+        cookie = (acc.get('cookie') or '').strip()
+
+        # 跳过完全未配置的空卡槽
+        has_cfg = bool(
+            fam_id or fold_id or per_id or acc.get('username') or sk
+            or (i == 3 and os.path.exists(os.path.join(DB_DIR, "cookies.json")))
+        )
+        if not has_cfg:
+            continue
+
         if not sk or not cookie:
-            sk, cookie = refresh_account_logic(i, cfg)
-            
-        if sk and fam_id and fold_id:
+            new_sk, new_cookie = refresh_account_logic(i, cfg)
+            sk = new_sk or sk
+            cookie = new_cookie or cookie
+
+        # === 1. 家庭云：清空临时目录 + 无论目录是否为空都强制清空回收站 ===
+        if sk and fam_id:
+            fam_del = 0
             try:
-                items = family_client.get_family_items(fam_id, fold_id, sk)
-                del_count = sum([family_client.delete_item(fam_id, item['fileId'], sk) for item in items])
-                if del_count > 0: family_client.empty_family_recycle(fam_id, sk)
-            except: pass
-            
-        if sk and cookie and per_id:
+                if fold_id:
+                    for _ in range(5):  # 兼容超过 60 个残留文件的分页清理
+                        items = family_client.get_family_items(fam_id, fold_id, sk)
+                        if not items:
+                            break
+                        batch_del = sum(1 for item in items if family_client.delete_item(fam_id, item['fileId'], sk))
+                        fam_del += batch_del
+                        if batch_del == 0 or len(items) < 60:
+                            break
+                    if fam_del > 0:
+                        time.sleep(2)  # 等云端落入回收站后再彻底粉碎
+
+                rec_ok = family_client.empty_family_recycle(fam_id, sk)
+                if rec_ok:
+                    logger.info(f"[全量清理] ✅ 卡槽 {i+1}(家庭云): 清理临时文件 {fam_del} 个，回收站已强制清空！")
+                else:
+                    logger.warning(f"[全量清理] ⚠️ 卡槽 {i+1}(家庭云): 已删临时文件 {fam_del} 个，但清空回收站未返回成功。")
+            except Exception as e:
+                logger.warning(f"[全量清理] ❌ 卡槽 {i+1}(家庭云) 清理异常: {e}")
+
+        # === 2. 个人云：只要有登录凭证，先清临时目录(如已配)，再强制清空回收站 ===
+        if sk and cookie:
+            per_del = 0
             try:
-                items = personal_client.get_personal_items(per_id, cookie)
-                del_count = sum([personal_client.delete_item(item['fileId'], cookie) for item in items])
-                if del_count > 0: personal_client.empty_personal_recycle(sk, cookie)
-            except: pass
-            
-    logger.info("[清理完毕] 全区垃圾回收作业圆满完成！")
+                if per_id:
+                    items = personal_client.get_personal_items(per_id, cookie)
+                    per_del = sum(1 for item in items if personal_client.delete_item(item['fileId'], cookie))
+                    if per_del > 0:
+                        time.sleep(2)
+
+                rec_ok = personal_client.empty_personal_recycle(sk, cookie)
+                if rec_ok:
+                    logger.info(f"[全量清理] ✅ 卡槽 {i+1}(个人云): 清理临时文件 {per_del} 个，回收站已强制清空！")
+                else:
+                    logger.warning(f"[全量清理] ⚠️ 卡槽 {i+1}(个人云): 已删临时文件 {per_del} 个，但清空回收站未返回成功。")
+            except Exception as e:
+                logger.warning(f"[全量清理] ❌ 卡槽 {i+1}(个人云) 清理异常: {e}")
+
+    logger.info("[清理完毕] 💥 189 全区临时目录与回收站清理作业圆满完成！")
 
 @app_main.route('/api/clear_all', methods=['POST'])
 def api_clear_all():
@@ -590,13 +699,22 @@ def update_global_config():
     cfg['yun139_mail_cookie_2'] = request.form.get('yun139_mail_cookie_2', '').strip()
     cfg['yun139_temp_folder_id_2'] = request.form.get('yun139_temp_folder_id_2', '').strip()  # 👈 新增保存
     cfg['yun139_strategy'] = request.form.get('yun139_strategy', 'slot1')
-    
+    cfg['reg_enabled'] = request.form.get('reg_enabled', 'false')
+    cfg['reg_template_user'] = request.form.get('reg_template_user', '').strip()
+    cfg['reg_emby_url'] = request.form.get('reg_emby_url', '').strip()
+    try: cfg['reg_max_users'] = max(1, int(request.form.get('reg_max_users', 20)))
+    except: cfg['reg_max_users'] = 20
+    try: cfg['reg_stream_limit'] = max(1, int(request.form.get('reg_stream_limit', 2)))
+    except: cfg['reg_stream_limit'] = 2
+
+    skip_keys = ['accounts', 'cloud_strategy', 'mode_a_channel', 'force_mode_b', 'tg_proxy',
+                 'reg_enabled', 'reg_template_user', 'reg_emby_url', 'reg_max_users', 'reg_stream_limit']
     for k in cfg.keys():
-        if k not in ['accounts', 'cloud_strategy', 'mode_a_channel', 'force_mode_b', 'tg_proxy'] and k in request.form:
+        if k not in skip_keys and k in request.form:
             val = request.form.get(k, '').strip()
-            if k in ['delete_delay', 'shield_delay', 'delete_delay_139', 'yun139_link_expire']: 
+            if k in ['delete_delay', 'shield_delay', 'delete_delay_139', 'yun139_link_expire']:
                 cfg[k] = int(val) if val else 600
-            else: 
+            else:
                 cfg[k] = val
             
     save_config(cfg)
@@ -709,6 +827,16 @@ ADMIN_HTML = """
                     <button type="button" onclick="clear139Recycle()" style="background:#ea580c; color:white; border:none; border-radius:6px; height:38px; cursor:pointer; font-weight:bold; transition: 0.2s; margin-top:5px;">🟠 一键清空139回收站</button>
                 </div>
             </div>
+        </div>
+        <div class="card">
+         <h3>👥 Emby 邀请码管理（注册页：<a href="/register" target="_blank" style="color:#2563eb;">/register</a>）</h3>
+         <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
+             <input type="text" id="invNote" placeholder="备注（如：给张三）" style="flex:2; min-width:140px; margin-bottom:0;">
+             <input type="number" id="invMaxUses" value="1" min="1" max="50" title="单个码可用次数" style="width:85px; margin-bottom:0;">
+             <input type="number" id="invCount" value="1" min="1" max="20" title="生成数量" style="width:85px; margin-bottom:0;">
+             <button type="button" onclick="createInvites()" class="btn-green" style="width:auto; padding:10px 16px;">➕ 生成邀请码</button>
+         </div>
+         <div id="inviteList" style="font-size:13px; color:#475569; max-height:220px; overflow-y:auto;">加载中...</div>
         </div>
         <div class="card">
             <h3>⚙️ 综合配置中心</h3>
@@ -902,6 +1030,23 @@ ADMIN_HTML = """
                             <input type="text" name="local_strm_dir_139" value="{{ cfg.local_strm_dir_139 }}" style="margin-bottom:0;">
                         </div>
 
+                        <h3 style="margin-top:20px; border:none;">👥 Emby 自助注册设置</h3>
+                        <div class="path-box" style="border-color:#93c5fd; background:#eff6ff;">
+                            <label>是否开放邀请注册</label>
+                            <select name="reg_enabled">
+                                <option value="true" {% if cfg.get('reg_enabled', 'true') | string | lower == 'true' %}selected{% endif %}>✅ 开启（凭邀请码注册）</option>
+                                <option value="false" {% if cfg.get('reg_enabled', 'true') | string | lower != 'true' %}selected{% endif %}>⛔ 关闭（暂停一切新注册）</option>
+                            </select>
+                            <label>权限模板账号名（在 Emby 建一个普通号配好媒体库，留空则默认全库）</label>
+                            <input type="text" name="reg_template_user" value="{{ cfg.get('reg_template_user', '') }}" placeholder="例如: template_user">
+                            <div style="display:flex; gap:10px;">
+                                <div style="flex:1;"><label>Emby 总人数上限</label><input type="number" name="reg_max_users" value="{{ cfg.get('reg_max_users', 20) }}"></div>
+                                <div style="flex:1;"><label>单号同时播放数</label><input type="number" name="reg_stream_limit" value="{{ cfg.get('reg_stream_limit', 2) }}"></div>
+                            </div>
+                            <label>注册成功后展示给用户的 Emby 连接地址</label>
+                            <input type="text" name="reg_emby_url" value="{{ cfg.get('reg_emby_url', '') }}" placeholder="例如: https://emby.363689.xyz" style="margin-bottom:0;">
+                        </div>
+
                         <!-- 💡 【移到右侧底部】消息推送 -->
                         <h3 style="margin-top:20px; border:none;">📱 消息推送</h3>
                         <div class="path-box">
@@ -946,6 +1091,56 @@ ADMIN_HTML = """
                 if (oldScrollHeight - clientHeight - oldScrollTop < 30) { box.scrollTop = box.scrollHeight; } else { box.scrollTop = oldScrollTop; }
             });
         }
+        function loadInvites() {
+            fetch('/api/invites').then(r => r.json()).then(res => {
+                const box = document.getElementById('inviteList');
+                if (!res.data || res.data.length === 0) {
+                    box.innerHTML = '<div style="color:#94a3b8; padding:8px 0;">暂无邀请码，点击上方按钮即可生成。</div>';
+                    return;
+                }
+                box.innerHTML = res.data.map(it => {
+                    const exhausted = it.used_count >= it.max_uses;
+                    const badge = exhausted
+                        ? '<span style="color:#94a3b8;">[已用完]</span>'
+                        : `<span style="color:#10b981; font-weight:bold;">[可用 ${it.used_count}/${it.max_uses}]</span>`;
+                    const users = it.used_by.length ? ` | 已注册: ${it.used_by.join(', ')}` : '';
+                    return `<div style="display:flex; justify-content:space-between; align-items:center; padding:8px 6px; border-bottom:1px solid #e2e8f0; gap:8px;">
+                        <div style="word-break:break-all;"><code>${it.code}</code> ${badge} <span style="color:#64748b;">${it.note ? '('+it.note+')' : ''}${users}</span></div>
+                        <div style="display:flex; gap:6px; flex-shrink:0;">
+                            ${exhausted ? '' : `<button type="button" onclick="copyInviteLink('${it.code}')" style="padding:4px 8px; font-size:12px; background:#0ea5e9;">复制链接</button>`}
+                            <button type="button" onclick="deleteInvite('${it.code}')" style="padding:4px 8px; font-size:12px; background:#ef4444;">作废</button>
+                        </div>
+                    </div>`;
+                }).join('');
+            });
+        }
+        function createInvites() {
+            const note = document.getElementById('invNote').value.trim();
+            const max_uses = parseInt(document.getElementById('invMaxUses').value || '1');
+            const count = parseInt(document.getElementById('invCount').value || '1');
+            fetch('/api/invites/create', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({note, max_uses, count})
+            }).then(r => r.json()).then(() => { document.getElementById('invNote').value = ''; loadInvites(); });
+        }
+        function deleteInvite(code) {
+            if (!confirm('确定作废邀请码 ' + code + ' ？')) return;
+            fetch('/api/invites/delete', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({code})
+            }).then(() => loadInvites());
+        }
+        function copyInviteLink(code) {
+            const url = window.location.origin + '/register?code=' + encodeURIComponent(code);
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(url).then(() => alert('已复制专属注册链接： ' + url));
+            } else {
+                prompt('请手动复制以下注册链接：', url);
+            }
+        }
+        loadInvites();
         setInterval(fetchLogs, 2000); fetchLogs();
     </script>
 </body>
@@ -1542,6 +1737,13 @@ class Cloud139NativeEngine:
             
             logger.info(f"[清理预约] 139云盘：{name} 将在 {time_str}后 永久销毁")
             time.sleep(delay)
+
+            # ⏳ 删前查 Emby：仍在播放则每次延后 15 分钟（最多顺延 12 次 / 3 小时）
+            extend_cnt = 0
+            while extend_cnt < 12 and is_emby_playing(match_name=name):
+                extend_cnt += 1
+                logger.info(f"⏳ [清理续命] 139云盘：检测到 Emby 仍在播放【{name}】，顺延 15 分钟销毁 ({extend_cnt}/12)")
+                time.sleep(900)
             
             if not auth: auth = self.ensure_auth(1)
             
@@ -1562,30 +1764,73 @@ class Cloud139NativeEngine:
     def empty_recycle_bin(self):
         cfg = read_config()
         control_host = cfg.get("yun139_control_host", "").strip() or "https://personal-kd-njs.yun.139.com"
+        list_url = control_host.rstrip('/') + "/hcy/file/list"
         del_file_url = control_host.rstrip('/') + "/hcy/file/batchDelete"
         clear_url = control_host.rstrip('/') + "/hcy/recyclebin/clear"
+        self.url_cache.clear()
 
         for slot in [1, 2]:
             suffix = "" if slot == 1 else "_2"
-            if not cfg.get(f"yun139_phone{suffix}") and not cfg.get(f"yun139_mail_cookie{suffix}"):
+            if (
+                not cfg.get(f"yun139_phone{suffix}")
+                and not cfg.get(f"yun139_mail_cookie{suffix}")
+                and not cfg.get(f"yun139_token{suffix}")
+            ):
                 continue
 
             try:
                 auth = self.ensure_auth(slot)
-                
-                # 1. 从磁盘持久化文件中读取即便重启也保留的 fid 列表
-                fids = self._pop_active_fids(slot)
-                if fids:
-                    logger.info(f"[139全扫] 🧹 发现卡槽 {slot} 记录的 {len(fids)} 个临时文件(含历史跨重启文件)，正在移入回收站...")
-                    self.cloud_request(del_file_url, {"fileIds": fids}, auth, self.PERSONAL_HEADERS)
-                
-                # 2. 彻底清空回收站物理释放空间
-                logger.info(f"[清理个人] 🟠 正在彻底清空卡槽 {slot} 回收站...")
+                all_fids = []
+
+                # 1. 收集持久化记录中的跨重启临时文件 fid
+                tracked_fids = self._pop_active_fids(slot)
+                for fid in tracked_fids:
+                    if str(fid) not in all_fids:
+                        all_fids.append(str(fid))
+
+                # 2. 若配置了专属临时隔离目录（严防误扫根目录 /），直接在线扫描目录里的全部残留文件
+                folder_key = "yun139_temp_folder_id" if slot == 1 else "yun139_temp_folder_id_2"
+                custom_folder_id = cfg.get(folder_key, "").strip()
+                if custom_folder_id and custom_folder_id not in ("/", "00019700101000000001"):
+                    try:
+                        cursor = ""
+                        for _ in range(10):
+                            list_body = {
+                                "parentFileId": custom_folder_id,
+                                "pageInfo": {"pageSize": 100, "pageCursor": cursor},
+                                "orderBy": "updated_at",
+                                "orderDirection": "DESC",
+                            }
+                            l_resp = self.cloud_request(list_url, list_body, auth, self.PERSONAL_HEADERS)
+                            l_data = l_resp.get("data") or {}
+                            for item in l_data.get("items") or []:
+                                fid = item.get("fileId")
+                                if fid and item.get("type") != "folder" and str(fid) not in all_fids:
+                                    all_fids.append(str(fid))
+                            cursor = l_data.get("nextPageCursor") or ""
+                            if not cursor:
+                                break
+                    except Exception as scan_e:
+                        logger.warning(f"[139全扫] ⚠️ 卡槽 {slot} 扫描临时目录跳过: {scan_e}")
+
+                # 3. 分批移入回收站（单独捕获异常，防止已销毁的旧 fid 阻断后续清空回收站）
+                if all_fids:
+                    logger.info(f"[139全扫] 🧹 卡槽 {slot} 共发现 {len(all_fids)} 个临时/残留文件，正在移入回收站...")
+                    for idx in range(0, len(all_fids), 50):
+                        chunk = all_fids[idx:idx + 50]
+                        try:
+                            self.cloud_request(del_file_url, {"fileIds": chunk}, auth, self.PERSONAL_HEADERS)
+                        except Exception as del_e:
+                            logger.warning(f"[139全扫] ⚠️ 卡槽 {slot} 部分历史文件已不存在或删除跳过: {del_e}")
+                    time.sleep(2)  # 等云端落入回收站后再彻底粉碎
+
+                # 4. 无论临时目录是否为空，强制彻底清空回收站
+                logger.info(f"[清理个人] 🟠 正在强制清空卡槽 {slot} 回收站...")
                 resp = self.cloud_request(clear_url, {}, auth, self.PERSONAL_HEADERS)
                 if resp.get("success") or resp.get("code") == "0":
-                    logger.info(f"[清理个人] 💥 卡槽 {slot} 回收站已彻底清空，空间全部真实释放！")
+                    logger.info(f"[清理个人] 💥 卡槽 {slot} 临时目录与回收站已全部清空，物理空间真实释放！")
                 else:
-                    logger.warning(f"[清理异常] 卡槽 {slot} 清空失败: {resp}")
+                    logger.warning(f"[清理异常] 卡槽 {slot} 清空回收站失败: {resp}")
             except Exception as e:
                 logger.error(f"[清理报错] 卡槽 {slot}: {e}")
 
@@ -1856,13 +2101,23 @@ def cleanup_worker(name, f_md5, fam_id, fold_id, session_key):
         expire_str = time.strftime("%H:%M:%S", time.localtime(expire_time))
         logger.info(f"[清理预约] 🕰️ 家庭云：预定于 {expire_str} 执行【{name}】清理任务。")
         
+        extend_cnt = 0
         while True:
             with cache_lock:
                 if f_md5 not in upload_cache: return
                 expire_time = upload_cache[f_md5]['expire']
+                meta = md5_play_meta.get(f_md5, {})
                 
             now = time.time()
-            if now >= expire_time: break
+            if now >= expire_time:
+                if extend_cnt < 12 and is_emby_playing(item_id=meta.get('item_id'), match_name=meta.get('orig_name') or name):
+                    extend_cnt += 1
+                    with cache_lock:
+                        if f_md5 in upload_cache:
+                            upload_cache[f_md5]['expire'] = time.time() + 900
+                    logger.info(f"⏳ [清理续命] 家庭云：检测到 Emby 仍在播放【{name}】，自动延后 15 分钟清理 ({extend_cnt}/12)")
+                    continue
+                break
             sleep_time = expire_time - now
             if sleep_time > 0: time.sleep(sleep_time + 1)
 
@@ -1879,6 +2134,7 @@ def cleanup_worker(name, f_md5, fam_id, fold_id, session_key):
             
         with cache_lock:
             if f_md5 in upload_cache: del upload_cache[f_md5]
+            md5_play_meta.pop(f_md5, None)
     finally:
         with cache_lock:
             active_cleanup_tasks.discard(('family', f_md5))
@@ -1892,12 +2148,22 @@ def personal_cleanup_worker(file_id, session_key, cookie, f_md5):
         expire_str = time.strftime("%H:%M:%S", time.localtime(expire_time))
         logger.info(f"[清理预约] 🕰️ 个人云：预定于 {expire_str} 执行文件销毁任务。")
         
+        extend_cnt = 0
         while True:
             with cache_lock:
                 if f_md5 not in upload_cache: return
                 expire_time = upload_cache[f_md5]['expire']
+                meta = md5_play_meta.get(f_md5, {})
             now = time.time()
-            if now >= expire_time: break
+            if now >= expire_time:
+                if extend_cnt < 12 and is_emby_playing(item_id=meta.get('item_id'), match_name=meta.get('orig_name')):
+                    extend_cnt += 1
+                    with cache_lock:
+                        if f_md5 in upload_cache:
+                            upload_cache[f_md5]['expire'] = time.time() + 900
+                    logger.info(f"⏳ [清理续命] 个人云：检测到 Emby 仍在播放，自动延后 15 分钟销毁 ({extend_cnt}/12)")
+                    continue
+                break
             sleep_time = expire_time - now
             if sleep_time > 0: time.sleep(sleep_time + 1)
             
@@ -1911,6 +2177,7 @@ def personal_cleanup_worker(file_id, session_key, cookie, f_md5):
         
         with cache_lock:
             if f_md5 in upload_cache: del upload_cache[f_md5]
+            md5_play_meta.pop(f_md5, None)
     finally:
         with cache_lock:
             active_cleanup_tasks.discard(('personal', f_md5))
@@ -2051,15 +2318,24 @@ def play():
     if str(cfg.get('force_mode_b', 'false')).lower() == 'true' and cas and drive_type == '189':
         drive_type = '189_native'
 
+    pb_item = request.args.get('pb_item', '')
+    if pb_item:
+        with cache_lock:
+            tk = playback_tickets.get(str(pb_item))
+            if isinstance(tk, dict) and time.time() < tk.get('expire', 0):
+                tk['expire'] = time.time() + 1500  # 合法拉流/拖动/重连，自动滑动续期 25 分钟
+
     range_header = request.headers.get('Range', '')
     if request.method == 'GET' and range_header and drive_type not in ['189_native', '139_native', '139', 'direct']:
         match = re.match(r'bytes=\d+-(\d+)', range_header)
         if match:
             end_byte = int(match.group(1))
             if 1 < end_byte < 2 * 1024 * 1024:
-                # 放行 VidHub 自身的头部探测，避免触发 403 导致反复重试拖慢起播
-                if 'vidhub' not in client_ua.lower():
-                    logger.warning(f"[防刷拦截] 拒绝极小预读嗅探 (Range: {range_header} | UA: {client_ua[:40]})")
+                with cache_lock:
+                    tk = playback_tickets.get(str(pb_item))
+                    has_valid_ticket = isinstance(tk, dict) and time.time() < tk.get('expire', 0)
+                if not has_valid_ticket:
+                    logger.warning(f"[防刷拦截] 无点播通行证，拒绝极小预读嗅探 (Range: {range_header} | UA: {client_ua[:40]})")
                     return "Sniff Blocked", 403
 
     # ==========================================
@@ -2387,6 +2663,13 @@ def play():
             human_size = format_size(raw_size)
             name = j.get('name') or j.get('fileName')
             base_safe_name = "".join(x for x in name if x not in r'\/:*?"<>|')
+            emby_item_id = request.args.get('emby_item') or request.args.get('pb_item') or ''
+            with cache_lock:
+                prev_meta = md5_play_meta.get(f_md5, {})
+                md5_play_meta[f_md5] = {
+                    'item_id': str(emby_item_id) if emby_item_id else prev_meta.get('item_id', ''),
+                    'orig_name': base_safe_name
+                }
             
             # =========================================================
             # 🧼 终极洗名引擎：斩断年份后缀，提取 PT 核心元数据 (V10 专属)
@@ -2479,7 +2762,7 @@ def play():
                         if current_time - cached_data.get('url_time', 0) < link_expire_sec:
                             download_url = cached_data['download_url']
                         else:
-                            logger.info(f"♻️ [票据过期] 距离上次获取已超 {link_expire_sec} 秒，强行作废，提取新鲜直链...")
+                            logger.info(f"[票据过期] 距离上次获取已超 {link_expire_sec} 秒，强行作废，提取新鲜直链...")
                             upload_cache[f_md5]['download_url'] = None
                     else:
                         is_processing_by_others = True
@@ -3075,9 +3358,44 @@ def handle_playback_info(item_id):
             except:
                 pass
 
+        # 自动捕获 Emby API Key 供清理续命使用
+        _capture_emby_key_from_request()
+
         # 仅浏览详情页(非真实点播)时直接原样透传给 Emby
         if not is_real_playback:
             return _proxy_raw_to_emby()
+
+        # 🎫 签发 25 分钟滑动通行证：同设备切下一集立即顶替作废上一集；间隔 >10s 重试时强刷旧直链缓存
+        req_ip = (request.headers.get('X-Forwarded-For') or request.headers.get('X-Real-IP') or request.remote_addr or '').split(',')[0].strip()
+        dev_hint = request.args.get('DeviceId') or request.headers.get('User-Agent', '')[:30]
+        device_key = f"{req_ip}|{dev_hint}"
+
+        with cache_lock:
+            now_ts = time.time()
+            # 清理过期票 + 同设备切集立即作废旧集通行证
+            for k in list(playback_tickets.keys()):
+                v = playback_tickets[k]
+                if not isinstance(v, dict) or v.get('expire', 0) < now_ts:
+                    del playback_tickets[k]
+                elif k != str(item_id) and v.get('device') == device_key:
+                    del playback_tickets[k]
+
+            prev_tk = playback_tickets.get(str(item_id))
+            prev_pb_time = prev_tk.get('pb_time', 0) if isinstance(prev_tk, dict) else 0
+            playback_tickets[str(item_id)] = {
+                'expire': now_ts + 1500,
+                'device': device_key,
+                'pb_time': now_ts
+            }
+
+            # 间隔超 10 秒再次点播/点重试，作废 120 秒旧直链缓存，强制提取新鲜 CDN 节点
+            if now_ts - prev_pb_time > 10:
+                for k_md5, meta in list(md5_play_meta.items()):
+                    if meta.get('item_id') == str(item_id) and k_md5 in upload_cache:
+                        c_entry = upload_cache[k_md5]
+                        if c_entry.get('download_url') and (now_ts - c_entry.get('url_time', 0) > 10):
+                            c_entry['url_time'] = 0
+                            logger.info(f"[重连刷新] 检测到重新点播/重试，作废旧直链缓存，提取新鲜节点 (Item: {item_id})")
 
         # 1. 先用无探测参数向本地 Emby 拿基础 MediaSources（不触发 ffprobe，~10ms 返回）
         skip_params = [(k, v) for k, v in orig_args if k.lower() not in ('isplayback', 'autoopenlivestream')]
@@ -3111,7 +3429,7 @@ def handle_playback_info(item_id):
         if not has_unprobed_strm:
             return _proxy_raw_to_emby()
 
-        # 3. 补全直连属性并剔除转码指令，让 VidHub 直接拉流走 5001 -> 302
+        # 3. 补全直连属性并剔除转码指令，让播放器直接拉流走 5001 -> 302
         play_session_id = data.get('PlaySessionId', '')
         api_key = request.args.get('api_key') or request.args.get('X-Emby-Token') or ''
 
@@ -3171,7 +3489,8 @@ def catch_all_for_emby(full_path):
     pb_match = re.search(r'/Items/(\d+)/PlaybackInfo', request.path, re.IGNORECASE)
     if pb_match:
         return handle_playback_info(pb_match.group(1))
-
+    
+    _capture_emby_key_from_request()
     match = re.search(r'/(?:videos|Items)/(\d+)/(?:stream|original|Download)', request.path, re.IGNORECASE)
     if not match: return redirect(f"{EMBY_HOST}{request.full_path}", code=302)
     
@@ -3204,6 +3523,15 @@ def catch_all_for_emby(full_path):
             if is_direct and 'cas' in query_params and 'drive' not in query_params:
                 query_params['drive'] = ['189_native']
 
+            # 🎫 始终透传 emby_item 供在播续命匹配；仅当存在有效通行证时透传 pb_item 并同步滑动续期
+            if 'play' in parsed_url.path.lower():
+                query_params['emby_item'] = [str(item_id)]
+                with cache_lock:
+                    tk = playback_tickets.get(str(item_id))
+                    if isinstance(tk, dict) and time.time() < tk.get('expire', 0):
+                        tk['expire'] = time.time() + 1500
+                        query_params['pb_item'] = [str(item_id)]
+
             new_query = urllib.parse.urlencode(query_params, doseq=True)
             path_str = parsed_url.path if parsed_url.path.startswith('/') else '/' + parsed_url.path
             
@@ -3225,6 +3553,447 @@ def catch_all_for_emby(full_path):
             return redirect(f"{EMBY_HOST}{request.full_path}", code=302)
     except:
         return redirect(f"{EMBY_HOST}{request.full_path}", code=302)
+
+# ==========================================
+# 👥 Emby 邀请码自助注册引擎 (小圈子安全版)
+# ==========================================
+import secrets
+
+INVITE_DB_FILE = os.path.join(DB_DIR, "invites.json")
+invite_lock = threading.Lock()
+reg_fail_tracker = {}  # {ip: [fail_timestamps]}
+
+def _load_invites():
+    try:
+        if os.path.exists(INVITE_DB_FILE):
+            with open(INVITE_DB_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except:
+        pass
+    return {}
+
+def _save_invites(data):
+    with open(INVITE_DB_FILE, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+def _check_reg_rate_limit(ip):
+    now = time.time()
+    hist = [t for t in reg_fail_tracker.get(ip, []) if now - t < 600]
+    reg_fail_tracker[ip] = hist
+    return len(hist) < 5
+
+def _record_reg_fail(ip):
+    now = time.time()
+    hist = [t for t in reg_fail_tracker.get(ip, []) if now - t < 600]
+    hist.append(now)
+    reg_fail_tracker[ip] = hist
+
+def _emby_admin_request(method, path, json_body=None, timeout=8):
+    """优先使用主力 Linux API Key，失败自动回退备用 Key"""
+    keys = [k for k in (API_KEY_LINUX, API_KEY_APP) if k]
+    last_err = "未配置 Emby API Key"
+    for k in keys:
+        try:
+            sep = '&' if '?' in path else '?'
+            url = f"{EMBY_HOST}{path}{sep}api_key={k}"
+            r = emby_session.request(method, url, json=json_body, timeout=timeout)
+            if r.status_code in (200, 204):
+                return r
+            last_err = f"HTTP {r.status_code}: {r.text[:120]}"
+        except Exception as e:
+            last_err = str(e)
+    raise Exception(last_err)
+
+REGISTER_HTML = """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Emby 账号自助注册</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+        .card { width: 100%; max-width: 400px; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 28px 24px; box-shadow: 0 20px 40px rgba(0,0,0,0.4); }
+        h2 { margin: 0 0 6px; font-size: 1.35rem; color: #f8fafc; text-align: center; }
+        .sub { text-align: center; font-size: 13px; color: #94a3b8; margin-bottom: 22px; }
+        label { display: block; font-size: 13px; color: #cbd5e1; margin-bottom: 6px; font-weight: 600; }
+        input { width: 100%; padding: 11px 12px; margin-bottom: 14px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; box-sizing: border-box; }
+        input:focus { outline: none; border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,0.18); }
+        button { width: 100%; padding: 12px; border: none; border-radius: 8px; background: #2563eb; color: #fff; font-size: 15px; font-weight: bold; cursor: pointer; margin-top: 4px; }
+        button:hover { background: #1d4ed8; }
+        button:disabled { background: #475569; cursor: not-allowed; }
+        .msg { margin-top: 16px; padding: 12px; border-radius: 8px; font-size: 13px; line-height: 1.6; display: none; word-break: break-all; }
+        .msg.err { display: block; background: rgba(239,68,68,0.15); border: 1px solid #ef4444; color: #fca5a5; }
+        .msg.ok { display: block; background: rgba(16,185,129,0.15); border: 1px solid #10b981; color: #6ee7b7; }
+        .tips { margin-top: 18px; font-size: 12px; color: #64748b; line-height: 1.6; border-top: 1px dashed #334155; padding-top: 12px; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h2>🎬 私人影库自助注册</h2>
+        <div class="sub">仅限受邀好友使用 · 凭邀请码开通</div>
+        <form id="regForm">
+            <label>邀请码</label>
+            <input type="text" id="invite_code" value="{{ preset_code }}" placeholder="请输入邀请码" required autocomplete="off">
+            <label>用户名（3～20位英文、数字或下划线）</label>
+            <input type="text" id="username" placeholder="例如: xiaoming" required autocomplete="username">
+            <label>登录密码（至少 6 位）</label>
+            <input type="password" id="password" placeholder="请输入密码" required autocomplete="new-password">
+            <label>确认密码</label>
+            <input type="password" id="password2" placeholder="请再次输入密码" required autocomplete="new-password">
+            <button type="submit" id="submitBtn">立即开通账号</button>
+        </form>
+        <div id="msgBox" class="msg"></div>
+        <div class="tips">
+            • 建议使用 Infuse / Hills / VidHub / WWPlayer / SenPlayer 等客户端直连播放。<br>
+            • 请勿在客户端开启后台自动扫库或预加载下一集，请勿外借账号。
+        </div>
+    </div>
+    <script>
+        document.getElementById('regForm').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const btn = document.getElementById('submitBtn');
+            const box = document.getElementById('msgBox');
+            const code = document.getElementById('invite_code').value.trim();
+            const username = document.getElementById('username').value.trim();
+            const password = document.getElementById('password').value;
+            const password2 = document.getElementById('password2').value;
+            box.className = 'msg';
+            if (password !== password2) {
+                box.className = 'msg err';
+                box.textContent = '两次输入的密码不一致';
+                return;
+            }
+            btn.disabled = true;
+            btn.textContent = '正在开通中...';
+            try {
+                const res = await fetch('/api/register', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({invite_code: code, username: username, password: password})
+                });
+                const data = await res.json();
+                if (res.ok && data.code === 200) {
+                    box.className = 'msg ok';
+                    let info = '✅ 账号开通成功！<br>用户名：<b>' + data.username + '</b>';
+                    if (data.emby_url) info += '<br>服务器地址：<b>' + data.emby_url + '</b>';
+                    info += '<br>现在可以直接在 Emby 客户端登录观影。';
+                    box.innerHTML = info;
+                    document.getElementById('regForm').reset();
+                } else {
+                    box.className = 'msg err';
+                    box.textContent = '❌ ' + (data.msg || '注册失败');
+                }
+            } catch (err) {
+                box.className = 'msg err';
+                box.textContent = '❌ 网络请求异常，请稍后重试';
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '立即开通账号';
+            }
+        });
+    </script>
+</body>
+</html>
+"""
+
+@app_main.route('/register', methods=['GET'])
+def emby_register_page():
+    preset_code = request.args.get('code', '').strip()
+    return render_template_string(REGISTER_HTML, preset_code=preset_code)
+
+@app_main.route('/api/invites', methods=['GET'])
+def api_list_invites():
+    with invite_lock:
+        invites = _load_invites()
+    items = []
+    for code, info in invites.items():
+        items.append({
+            "code": code,
+            "max_uses": info.get("max_uses", 1),
+            "used_count": info.get("used_count", 0),
+            "used_by": info.get("used_by", []),
+            "note": info.get("note", ""),
+            "created_at": info.get("created_at", 0)
+        })
+    items.sort(key=lambda x: x["created_at"], reverse=True)
+    return jsonify({"code": 200, "data": items})
+
+@app_main.route('/api/invites/create', methods=['POST'])
+def api_create_invites():
+    data = request.json or {}
+    count = min(max(int(data.get("count", 1)), 1), 20)
+    max_uses = min(max(int(data.get("max_uses", 1)), 1), 50)
+    note = str(data.get("note", "")).strip()[:30]
+    created = []
+    with invite_lock:
+        invites = _load_invites()
+        for _ in range(count):
+            code = "EMBY-" + secrets.token_hex(4).upper()
+            invites[code] = {
+                "created_at": int(time.time()),
+                "max_uses": max_uses,
+                "used_count": 0,
+                "used_by": [],
+                "note": note
+            }
+            created.append(code)
+        _save_invites(invites)
+    logger.info(f"[邀请码管理] 新增 {len(created)} 个邀请码 (备注: {note or '无'})")
+    return jsonify({"code": 200, "codes": created})
+
+@app_main.route('/api/invites/delete', methods=['POST'])
+def api_delete_invite():
+    code = str((request.json or {}).get("code", "")).strip()
+    with invite_lock:
+        invites = _load_invites()
+        if code in invites:
+            del invites[code]
+            _save_invites(invites)
+    return jsonify({"code": 200, "msg": "已作废"})
+
+@app_main.route('/api/register', methods=['POST'])
+def api_emby_register():
+    cfg = read_config()
+    if str(cfg.get('reg_enabled', 'true')).lower() != 'true':
+        return jsonify({"code": 403, "msg": "当前已关闭自助注册"}), 403
+
+    client_ip = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()
+    if not _check_reg_rate_limit(client_ip):
+        return jsonify({"code": 429, "msg": "尝试次数过多，请 10 分钟后再试"}), 429
+
+    body = request.json or {}
+    invite_code = str(body.get('invite_code', '')).strip().upper()
+    username = str(body.get('username', '')).strip()
+    password = str(body.get('password', ''))
+
+    if not re.match(r'^[A-Za-z0-9_]{3,20}$', username):
+        return jsonify({"code": 400, "msg": "用户名需为 3～20 位英文、数字或下划线"}), 400
+    if username.lower() in ('admin', 'administrator', 'root', 'emby', 'system', 'guest', 'test'):
+        return jsonify({"code": 400, "msg": "该用户名不可用，请换一个"}), 400
+    if len(password) < 6 or len(password) > 64:
+        return jsonify({"code": 400, "msg": "密码长度需在 6～64 位之间"}), 400
+
+    with invite_lock:
+        invites = _load_invites()
+        inv = invites.get(invite_code)
+        if not inv or inv.get("used_count", 0) >= inv.get("max_uses", 1):
+            _record_reg_fail(client_ip)
+            return jsonify({"code": 400, "msg": "邀请码无效或已被使用"}), 400
+
+        # 1. 拉取 Emby 现有用户：检查人数上限、重名与模板号
+        try:
+            users_resp = _emby_admin_request("GET", "/emby/Users")
+            users = users_resp.json()
+        except Exception as e:
+            logger.error(f"[自助注册] 连接本地 Emby 失败: {e}")
+            return jsonify({"code": 500, "msg": "媒体服务器暂不可用，请联系管理员"}), 500
+
+        max_users = int(cfg.get('reg_max_users', 20))
+        if len(users) >= max_users:
+            return jsonify({"code": 403, "msg": "影库名额已满，暂不开放新注册"}), 403
+
+        if any(str(u.get('Name', '')).lower() == username.lower() for u in users):
+            return jsonify({"code": 409, "msg": "用户名已存在，请换一个"}), 409
+
+        tpl_name = str(cfg.get('reg_template_user', '')).strip().lower()
+        tpl_user = next((u for u in users if tpl_name and str(u.get('Name', '')).lower() == tpl_name), None)
+
+        # 2. 创建新用户
+        new_user_id = None
+        try:
+            create_resp = _emby_admin_request("POST", "/emby/Users/New", {"Name": username})
+            new_user = create_resp.json()
+            new_user_id = new_user.get("Id")
+            if not new_user_id:
+                raise Exception("Emby 未返回新用户 ID")
+
+            # 3. 写入密码
+            _emby_admin_request("POST", f"/emby/Users/{new_user_id}/Password", {
+                "Id": new_user_id,
+                "CurrentPw": "",
+                "NewPw": password
+            })
+
+            # 4. 克隆模板权限并强制锁死安全策略（严禁转码/下载/删片）
+            policy = dict((tpl_user or new_user).get("Policy") or {})
+            stream_limit = int(cfg.get('reg_stream_limit', 2))
+            policy.update({
+                "IsAdministrator": False,
+                "IsHidden": True,
+                "IsDisabled": False,
+                "EnableUserPreferenceAccess": True,
+                "EnableRemoteControlOfOtherUsers": False,
+                "EnableSharedDeviceControl": False,
+                "EnableRemoteAccess": True,
+                "EnableLiveTvManagement": False,
+                "EnableLiveTvAccess": False,
+                "EnableMediaPlayback": True,
+                "EnableAudioPlaybackTranscoding": False,
+                "EnableVideoPlaybackTranscoding": False,
+                "EnablePlaybackRemuxing": False,
+                "EnableContentDeletion": False,
+                "EnableContentDownloading": False,
+                "EnableSyncTranscoding": False,
+                "EnableMediaConversion": False,
+                "SimultaneousStreamLimit": stream_limit
+            })
+            _emby_admin_request("POST", f"/emby/Users/{new_user_id}/Policy", policy)
+
+            # 5. 若存在模板账号，同步界面基础配置
+            if tpl_user and isinstance(tpl_user.get("Configuration"), dict):
+                try:
+                    _emby_admin_request("POST", f"/emby/Users/{new_user_id}/Configuration", tpl_user["Configuration"])
+                except:
+                    pass
+
+        except Exception as e:
+            # 任一步失败立即回滚删号，杜绝无密码或越权半成品账号
+            if new_user_id:
+                try:
+                    _emby_admin_request("DELETE", f"/emby/Users/{new_user_id}")
+                except:
+                    pass
+            logger.error(f"[自助注册] 开通账号 {username} 失败(已回滚): {e}")
+            return jsonify({"code": 500, "msg": "账号开通失败，请联系管理员"}), 500
+
+        # 6. 核销邀请码并保存
+        inv["used_count"] = inv.get("used_count", 0) + 1
+        inv.setdefault("used_by", []).append(f"{username} ({time.strftime('%m-%d %H:%M')})")
+        _save_invites(invites)
+
+    note_str = inv.get("note", "") or "无"
+    logger.info(f"[自助注册] ✅ 新用户 {username} 开通成功 (邀请码: {invite_code} | 备注: {note_str} | IP: {client_ip})")
+    send_push(
+        "🎉 Emby 新用户注册成功",
+        f"用户名：<b>{username}</b><br>邀请码：{invite_code}（备注：{note_str}）<br>来源 IP：{client_ip}<br>当前总用户数：{len(users) + 1}/{max_users}"
+    )
+
+    return jsonify({
+        "code": 200,
+        "msg": "注册成功",
+        "username": username,
+        "emby_url": cfg.get('reg_emby_url', '').strip()
+    })
+
+# ==========================================
+# 🔐 后台网页密码锁（内网免密 + 外网 30 天免重登，兼容套壳 App）
+# ==========================================
+ADMIN_PASSWORD = "xxsky1127"  # 👈 改这里！留空 "" 则关闭密码锁
+admin_login_fails = {}
+
+def _admin_cookie_token():
+    return hmac.new(ADMIN_PASSWORD.encode('utf-8'), b'casplay_admin_v10_lock', hashlib.sha256).hexdigest()
+
+def _is_lan_admin_request():
+    if request.headers.get('CF-Connecting-IP'):
+        return False
+    host_only = request.host.split(':')[0]
+    lan_re = r'^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.0\.0\.1|localhost)$'
+    if not re.match(lan_re, host_only):
+        return False
+    xff = (request.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
+    ip = xff or (request.remote_addr or '')
+    return bool(re.match(lan_re, ip))
+
+def _is_admin_authed():
+    if not ADMIN_PASSWORD:
+        return True
+    if _is_lan_admin_request():
+        return True
+    cookie_val = request.cookies.get('cas_admin_auth', '')
+    return bool(cookie_val) and hmac.compare_digest(cookie_val, _admin_cookie_token())
+
+ADMIN_LOGIN_HTML = """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>后台安全验证</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+        .box { width: 100%; max-width: 340px; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 26px 22px; box-shadow: 0 18px 36px rgba(0,0,0,0.4); }
+        h2 { margin: 0 0 6px; font-size: 1.25rem; text-align: center; color: #f8fafc; }
+        .sub { text-align: center; font-size: 12px; color: #94a3b8; margin-bottom: 20px; }
+        input { width: 100%; padding: 11px 12px; margin-bottom: 14px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 15px; box-sizing: border-box; }
+        input:focus { outline: none; border-color: #38bdf8; }
+        button { width: 100%; padding: 11px; border: none; border-radius: 8px; background: #2563eb; color: #fff; font-size: 15px; font-weight: bold; cursor: pointer; }
+        .err { margin-top: 12px; padding: 10px; border-radius: 8px; background: rgba(239,68,68,0.16); border: 1px solid #ef4444; color: #fca5a5; font-size: 13px; text-align: center; }
+    </style>
+</head>
+<body>
+    <div class="box">
+        <h2>🔐 追剧管家后台</h2>
+        <div class="sub">外网访问需验证密码（30 天内免重复输入）</div>
+        <form method="POST" action="/admin/login">
+            <input type="password" name="password" placeholder="请输入管理员密码" required autofocus>
+            <button type="submit">进入控制台</button>
+        </form>
+        {% if err %}<div class="err">{{ err }}</div>{% endif %}
+    </div>
+</body>
+</html>
+"""
+
+@app_main.before_request
+def _protect_admin_routes():
+    p = request.path
+    protected_prefixes = (
+        '/admin',
+        '/api/invites',
+        '/api/clear_all',
+        '/api/clear_139',
+        '/api/sync',
+        '/api/sync_local',
+    )
+    if not any(p == pref or p.startswith(pref + '/') for pref in protected_prefixes):
+        return None
+    if p in ('/admin/login', '/admin/logout'):
+        return None
+    if _is_admin_authed():
+        return None
+    if p.startswith('/api/') or p.startswith('/admin/logs'):
+        return jsonify({"code": 401, "msg": "未登录后台"}), 401
+    return redirect('/admin/login')
+
+@app_main.route('/admin/login', methods=['GET', 'POST'])
+def admin_login():
+    if _is_admin_authed():
+        return redirect('/admin')
+    if request.method == 'GET':
+        return render_template_string(ADMIN_LOGIN_HTML, err='')
+
+    ip = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()
+    now = time.time()
+    fails = [t for t in admin_login_fails.get(ip, []) if now - t < 600]
+    if len(fails) >= 5:
+        return render_template_string(ADMIN_LOGIN_HTML, err='输错次数过多，请 10 分钟后再试'), 429
+
+    pwd = request.form.get('password', '')
+    if hmac.compare_digest(pwd, ADMIN_PASSWORD):
+        admin_login_fails.pop(ip, None)
+        resp = app_main.make_response(redirect('/admin'))
+        resp.set_cookie(
+            'cas_admin_auth',
+            _admin_cookie_token(),
+            max_age=30 * 86400,
+            httponly=True,
+            samesite='Lax'
+        )
+        return resp
+
+    fails.append(now)
+    admin_login_fails[ip] = fails
+    return render_template_string(ADMIN_LOGIN_HTML, err='密码错误'), 401
+
+@app_main.route('/admin/logout')
+def admin_logout():
+    resp = app_main.make_response(redirect('/admin/login'))
+    resp.delete_cookie('cas_admin_auth')
+    return resp
 
 def run_main(): app_main.run(host='0.0.0.0', port=5000, use_reloader=False)
 def run_302(): app_302.run(host='0.0.0.0', port=5001, use_reloader=False)
