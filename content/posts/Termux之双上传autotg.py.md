@@ -2710,6 +2710,12 @@ import asyncio
 from datetime import datetime
 from urllib.parse import quote
 import httpx
+import random
+import string
+import hashlib
+import base64
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 # 🔥 必须放在导入 pyrogram 之前！修复 Python 3.12+ 兼容性问题
 try:
@@ -2738,6 +2744,13 @@ OLIST_LOCAL_MOUNT_NAME = "/TDownload" # Openlist中挂载的本地临时目录�
 OLIST_139_URL = "http://127.0.0.1:5255"
 OLIST_139_TOKEN = "openlist-f5178f57-0d47-4d4a-8031-81fdd386cdc0FRIGOBWFTT8aGBl37PJAgdbhVXpxnvI4O2bnsTvR3cL09O5h6cRqgeJhDo48kYQt"
 CLOUD_DIR_139 = "/139/139cas"
+
+# --- 139 原生多线程直传配置 (留空则自动回退 5255 OpenList) ---
+YUN139_PHONE = ""             # 139 手机号
+YUN139_MAIL_COOKIE = ""       # 139 邮箱 Cookie (含 Os_SSo_Sid 和 RMKEY)
+YUN139_TOKEN = "cGM6MTczMDczNzM3MDA6dXlGS0l1bHF8MXxSQ1N8MTc5ODcxMjc2NjUwM3xRblRVZ2FpQmxxVURBcl8xeGhkdDRTYmpQRkluTmpjWnEuekxBNkFFUDVldEVFa0pzREh0VmQ2dG5QSjFuWHRrVnBHZ2xiVWcyT3JXY2l4U2dwZ0FHVDVpTlpyT3hFZGhwWmNXOU1tWVhsOWEzOVhPcEk1MHFYd1FfUTdteHhXVkxTOUFxVG96STNPUmNDZEFYWkFkeUtndXNsTVd1MTIudlhROFJiVUNRcnMt"             # 可选：手动 Base64 Token
+YUN139_TEMP_FOLDER_ID = ""    # 可选：139 临时上传目录 ID (留空默认根目录，传完自动删)
+YUN139_UPLOAD_THREADS = 1     # 多线程并发分片数 (建议 1)
 
 # 🔥 端口严格分流：5000 负责 139 云端扫描，5555 负责 189 本地刮削
 STEWARD_BASE_URL = "http://127.0.0.1:5000" 
@@ -2788,6 +2801,472 @@ def set_mount_root(path):
     settings["mount_root"] = path
     with open(TG_SETTINGS_DB, "w", encoding="utf-8") as f: 
         json.dump(settings, f, ensure_ascii=False, indent=2)
+
+# =================================================================
+# 🟠 139 移动云盘原生多线程直传引擎 (绕过 OpenList 单线程限速)
+# =================================================================
+_139_SBOX = (
+0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16)
+_139_INV_SBOX = [0] * 256
+for _i139, _v139 in enumerate(_139_SBOX):
+    _139_INV_SBOX[_v139] = _i139
+_139_INV_SBOX = tuple(_139_INV_SBOX)
+_139_RCON = (0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36,0x6c,0xd8,0xab,0x4d)
+
+def _139_xtime(a): return (((a << 1) ^ 0x1b) & 0xff) if (a & 0x80) else (a << 1)
+def _139_mul(a, b):
+    r = 0
+    for _ in range(8):
+        if b & 1: r ^= a
+        a = _139_xtime(a)
+        b >>= 1
+    return r
+
+def _139_expand_key(key):
+    nk = len(key) // 4
+    nr = nk + 6
+    kc = [list(key[i:i+4]) for i in range(0, len(key), 4)]
+    for i in range(nk, 4 * (nr + 1)):
+        t = list(kc[i-1])
+        if i % nk == 0:
+            t = [_139_SBOX[b] for b in (t[1:] + t[:1])]
+            t[0] ^= _139_RCON[i // nk - 1]
+        elif nk > 6 and i % nk == 4:
+            t = [_139_SBOX[b] for b in t]
+        kc.append([kc[i-nk][j] ^ t[j] for j in range(4)])
+    return [sum(kc[r*4:(r+1)*4], []) for r in range(nr + 1)], nr
+
+def _139_shift_rows(s):
+    s[1],s[5],s[9],s[13] = s[5],s[9],s[13],s[1]
+    s[2],s[6],s[10],s[14] = s[10],s[14],s[2],s[6]
+    s[3],s[7],s[11],s[15] = s[15],s[3],s[7],s[11]
+
+def _139_inv_shift_rows(s):
+    s[1],s[5],s[9],s[13] = s[13],s[1],s[5],s[9]
+    s[2],s[6],s[10],s[14] = s[10],s[14],s[2],s[6]
+    s[3],s[7],s[11],s[15] = s[7],s[11],s[15],s[3]
+
+def _139_mix_columns(s):
+    for c in range(4):
+        a = s[c*4:c*4+4]
+        t = a[0]^a[1]^a[2]^a[3]
+        u = a[0]
+        s[c*4+0] ^= t ^ _139_xtime(a[0]^a[1])
+        s[c*4+1] ^= t ^ _139_xtime(a[1]^a[2])
+        s[c*4+2] ^= t ^ _139_xtime(a[2]^a[3])
+        s[c*4+3] ^= t ^ _139_xtime(a[3]^u)
+
+def _139_inv_mix_columns(s):
+    for c in range(4):
+        a = s[c*4:c*4+4]
+        s[c*4+0] = _139_mul(a[0],14)^_139_mul(a[1],11)^_139_mul(a[2],13)^_139_mul(a[3],9)
+        s[c*4+1] = _139_mul(a[0],9)^_139_mul(a[1],14)^_139_mul(a[2],11)^_139_mul(a[3],13)
+        s[c*4+2] = _139_mul(a[0],13)^_139_mul(a[1],9)^_139_mul(a[2],14)^_139_mul(a[3],11)
+        s[c*4+3] = _139_mul(a[0],11)^_139_mul(a[1],13)^_139_mul(a[2],9)^_139_mul(a[3],14)
+
+def _139_aes_block(block, rks, nr, decrypt=False):
+    s = list(block)
+    if not decrypt:
+        for i in range(16): s[i] ^= rks[0][i]
+        for r in range(1, nr):
+            for i in range(16): s[i] = _139_SBOX[s[i]]
+            _139_shift_rows(s); _139_mix_columns(s)
+            for i in range(16): s[i] ^= rks[r][i]
+        for i in range(16): s[i] = _139_SBOX[s[i]]
+        _139_shift_rows(s)
+        for i in range(16): s[i] ^= rks[nr][i]
+    else:
+        for i in range(16): s[i] ^= rks[nr][i]
+        for r in range(nr-1, 0, -1):
+            _139_inv_shift_rows(s)
+            for i in range(16): s[i] = _139_INV_SBOX[s[i]]
+            for i in range(16): s[i] ^= rks[r][i]
+            _139_inv_mix_columns(s)
+        _139_inv_shift_rows(s)
+        for i in range(16): s[i] = _139_INV_SBOX[s[i]]
+        for i in range(16): s[i] ^= rks[0][i]
+    return bytes(s)
+
+def _139_aes_cbc_encrypt(data, key, iv):
+    rks, nr = _139_expand_key(key)
+    pad_len = 16 - len(data) % 16
+    data += bytes([pad_len]) * pad_len
+    out = b""
+    prev = iv
+    for i in range(0, len(data), 16):
+        blk = bytes(a ^ b for a, b in zip(data[i:i+16], prev))
+        prev = _139_aes_block(blk, rks, nr)
+        out += prev
+    return out
+
+def _139_aes_cbc_decrypt(data, key, iv):
+    rks, nr = _139_expand_key(key)
+    out = b""
+    prev = iv
+    for i in range(0, len(data), 16):
+        blk = _139_aes_block(data[i:i+16], rks, nr, decrypt=True)
+        out += bytes(a ^ b for a, b in zip(blk, prev))
+        prev = data[i:i+16]
+    return out[:-out[-1]]
+
+def _139_aes_ecb_decrypt(data, key):
+    rks, nr = _139_expand_key(key)
+    out = b"".join(_139_aes_block(data[i:i+16], rks, nr, decrypt=True) for i in range(0, len(data), 16))
+    return out[:-out[-1]]
+
+class Direct139Uploader:
+    KEY1 = bytes.fromhex("73634235495062495331515373756c734e7253306c673d3d")
+    KEY2 = bytes.fromhex("7150714477323633586746674c337538")
+    CLIENT_KEY = "l3TryM&Q+X7@dzwk)qP"
+    HEADERS_BASE = {
+        "Accept": "application/json, text/plain, */*",
+        "Cms-Device": "default",
+        "mcloud-channel": "1000101",
+        "mcloud-client": "10701",
+        "mcloud-version": "7.14.0",
+        "Origin": "https://yun.139.com",
+        "Referer": "https://yun.139.com/w/",
+        "x-DeviceInfo": "||9|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||",
+        "x-huawei-channelSrc": "10000034",
+        "x-inner-ntwk": "2",
+        "x-m4c-caller": "PC",
+        "x-m4c-src": "10002",
+        "x-SvcType": "1",
+        "Inner-Hcy-Router-Https": "1",
+    }
+    PERSONAL_HEADERS = {
+        "Accept": "*/*",
+        "Connection": "keep-alive",
+        "x-yun-api-version": "v1",
+        "x-yun-app-channel": "10200153",
+        "x-yun-client-info": "||11|8.10.0.20261124|Apple Inc.|MacBookPro11,5|EF2320FCD80BB3BFD675A33B71B9B947-ENDIN||Windows 11 (10.0.22621.4387)|2880X1728|Q2hpbmVzZSAoU2ltcGxpZmllZCk=|||QXBwbGUgSW5jLkRFU0tUT1AtNFNKUVJGOA==|",
+        "x-yun-device-id": "EF2320FCD80BB3BFD675A33B71B9B947-ENDIN",
+        "x-yun-market-source": "000",
+        "x-yun-module-type": "100",
+        "x-yun-op-type": "1",
+        "x-yun-svc-type": "1",
+        "x-yun-url-type": "3",
+        "Accept-Language": "zh-CN,en,*",
+        "User-Agent": "Mozilla/5.0",
+    }
+
+    def __init__(self):
+        self.token_cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".139_upload_token.json")
+
+    def is_configured(self):
+        return bool(YUN139_TOKEN.strip() or (YUN139_PHONE.strip() and YUN139_MAIL_COOKIE.strip()))
+
+    def _md5(self, s): return hashlib.md5(s.encode()).hexdigest()
+    def _sha1_hex(self, s): return hashlib.sha1(s.encode()).hexdigest()
+    def _sorted_json(self, obj): return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    def cal_sign(self, body, ts, rand_str):
+        enc = quote(body, safe="~!*'()-._")
+        joined = "".join(sorted(enc))
+        b64 = base64.b64encode(joined.encode()).decode()
+        return self._md5(self._md5(b64) + self._md5(f"{ts}:{rand_str}")).upper()
+
+    def get_account(self, auth):
+        return base64.b64decode(auth).decode("utf-8", "replace").split(":")[1]
+
+    def _login_with_cookie(self):
+        account = YUN139_PHONE.strip()
+        cookie_str = YUN139_MAIL_COOKIE.strip()
+        sid, rmkey = "", ""
+        for part in cookie_str.split(";"):
+            part = part.strip()
+            if part.startswith("Os_SSo_Sid=") or part.startswith("Os_SSO_Sid="):
+                sid = part[11:]
+            elif part.startswith("RMKEY="):
+                rmkey = part[6:]
+        if not sid or not rmkey:
+            raise Exception("YUN139_MAIL_COOKIE 缺少 Os_SSo_Sid 或 RMKEY")
+
+        art_url = f"https://smsrebuild1.mail.10086.cn/setting/s?func={quote('umc:getArtifact')}&sid={sid}&cguid={int(time.time()*1000)}"
+        xml_body = b'<object><int name="appId">16</int><int name="envAuth">1</int></object>'
+        with httpx.Client(timeout=15.0, trust_env=False, proxy=None) as c:
+            art_resp = c.post(art_url, content=xml_body, headers={
+                "Content-Type": "application/xml",
+                "Cookie": f"RMKEY={rmkey}",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0"
+            })
+            art_body = art_resp.text
+            m = (re.search(r'"artifact"\s*:\s*"([^"]+)"', art_body) or
+                 re.search(r'artifact\s*[:=]\s*"([^"]+)"', art_body) or
+                 re.search(r'<string[^>]*name="artifact"[^>]*>\s*([^<]+)\s*</string>', art_body))
+            if not m:
+                raise Exception("Cookie 换取 artifact 失败，请检查 139 邮箱 Cookie 是否过期")
+            artifact = m.group(1).strip()
+
+            body = {
+                "clientkey_decrypt": self.CLIENT_KEY,
+                "clienttype": "886",
+                "cpid": "507",
+                "dycpwd": artifact,
+                "extInfo": {"ifOpenAccount": "0"},
+                "loginMode": "0",
+                "msisdn": account,
+                "pintype": "13",
+                "secinfo": self._sha1_hex("fetion.com.cn:" + artifact).upper(),
+                "version": "20250901",
+            }
+            iv = os.urandom(16)
+            payload = base64.b64encode(iv + _139_aes_cbc_encrypt(self._sorted_json(body).encode(), self.KEY1, iv)).decode()
+            final_resp = c.post("https://user-njs.yun.139.com/user/thirdlogin", content=payload.encode(), headers={
+                "hcy-cool-flag": "1",
+                "x-huawei-channelSrc": "10246600",
+                "x-sdk-channelSrc": "",
+                "x-MM-Source": "0",
+                "x-UserAgent": "android|23116PN5BC|android15|1.2.6|||1440x3200|10246600",
+                "x-DeviceInfo": "4|127.0.0.1|5|1.2.6|Xiaomi|23116PN5BC||02-00-00-00-00-00|android 15|1440x3200|android|||",
+                "Content-Type": "text/plain;charset=UTF-8",
+                "User-Agent": "okhttp/3.12.2"
+            })
+            txt = final_resp.text.strip()
+            if txt.startswith("{"):
+                layer1 = json.loads(txt)
+            else:
+                blob = base64.b64decode(txt)
+                layer1 = json.loads(_139_aes_cbc_decrypt(blob[16:], self.KEY1, blob[:16]))
+            if not layer1.get("data"):
+                raise Exception(f"139 兑换凭证失败: {layer1.get('msg', layer1)}")
+            inner = _139_aes_ecb_decrypt(bytes.fromhex(layer1["data"]), self.KEY2)
+            final_data = json.loads(inner)
+            auth_token = final_data.get("authToken", "")
+            if not auth_token:
+                raise Exception("139 兑换 authToken 失败")
+            account_ret = final_data.get("account", account)
+            auth = base64.b64encode(f"pc:{account_ret}:{auth_token}".encode()).decode()
+            try:
+                with open(self.token_cache_file, "w", encoding="utf-8") as f:
+                    json.dump({"auth": auth, "account": account_ret, "saved": int(time.time())}, f)
+            except:
+                pass
+            return auth
+
+    def ensure_auth(self, force_refresh=False):
+        if YUN139_TOKEN.strip():
+            return YUN139_TOKEN.strip()
+        if not force_refresh and os.path.exists(self.token_cache_file):
+            try:
+                with open(self.token_cache_file, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                auth = d.get("auth", "")
+                if auth:
+                    decoded = base64.b64decode(auth).decode()
+                    exp = int(decoded.split(":")[2].split("|")[3]) // 1000
+                    if exp - time.time() > 600:
+                        return auth
+            except:
+                pass
+        return self._login_with_cookie()
+
+    def cloud_request(self, url, body_obj, auth, extra_headers=None, timeout=30.0, use_pc_headers=False):
+        body = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False)
+        auth_clean = auth.strip()
+        auth_val = auth_clean if auth_clean.startswith("Basic") else "Basic " + auth_clean
+        if use_pc_headers:
+            headers = dict(self.PERSONAL_HEADERS)
+            headers["Content-Type"] = "application/json"
+            headers["Authorization"] = auth_val
+        else:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            rand = "".join(random.choices(string.ascii_letters + string.digits, k=16))
+            headers = dict(self.HEADERS_BASE)
+            headers["Content-Type"] = "application/json;charset=UTF-8"
+            headers["Authorization"] = auth_val
+            headers["mcloud-sign"] = f"{ts},{rand},{self.cal_sign(body, ts, rand)}"
+            if extra_headers:
+                headers.update(extra_headers)
+        with httpx.Client(timeout=timeout, trust_env=False, proxy=None) as c:
+            r = c.post(url, content=body.encode("utf-8"), headers=headers)
+            if r.status_code != 200:
+                raise Exception(f"HTTP {r.status_code}: {r.text[:200]}")
+            resp = r.json()
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raise Exception(f"API报错: code={resp.get('code')} message={resp.get('message')}")
+        return resp
+
+    def get_personal_host(self, auth):
+        resp = self.cloud_request("https://user-njs.yun.139.com/user/route/qryRoutePolicy", {
+            "userInfo": {"userType": 1, "accountType": 1, "accountName": self.get_account(auth)},
+            "modAddrType": 1
+        }, auth)
+        for pol in (resp.get("data") or {}).get("routePolicyList", []):
+            if pol.get("modName") == "personal":
+                return pol["httpsUrl"].rstrip("/")
+        raise Exception("139 路由策略响应异常")
+
+    def make_part_infos(self, size):
+        if size <= 10 * 1024 ** 3:
+            part_size = 100 * 1024 * 1024
+        elif size <= 20 * 1024 ** 3:
+            part_size = 200 * 1024 * 1024
+        else:
+            part_size = 512 * 1024 * 1024
+        n = max(1, (size + part_size - 1) // part_size)
+        return part_size, [
+            {"partNumber": i + 1, "partSize": min(part_size, size - i * part_size), "parallelHashCtx": {"partOffset": i * part_size}}
+            for i in range(n)
+        ]
+
+    def _delete_temp_file(self, fid, auth):
+        if not fid:
+            return
+        try:
+            del_url = "https://personal-kd-njs.yun.139.com/hcy/file/batchDelete"
+            self.cloud_request(del_url, {"fileIds": [str(fid)]}, auth, timeout=15.0, use_pc_headers=True)
+        except:
+            pass
+
+    def upload_and_get_cas(self, video_path, video_name, junk_data=b"", progress_cb=None):
+        """返回 (is_rapid, sha256_hex, target_total_bytes, cas_b64_bytes)"""
+        raw_size = os.path.getsize(video_path)
+        target_total_bytes = raw_size + len(junk_data)
+
+        # 1. 计算最终文件 SHA256
+        h_sha = hashlib.sha256()
+        with open(video_path, "rb") as f:
+            while True:
+                buf = f.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                h_sha.update(buf)
+        if junk_data:
+            h_sha.update(junk_data)
+        sha256_hex = h_sha.hexdigest().lower()
+
+        # 2. 鉴权 + 路由（缓存失效时自动重登）
+        auth = self.ensure_auth(force_refresh=False)
+        try:
+            host = self.get_personal_host(auth)
+        except Exception:
+            auth = self.ensure_auth(force_refresh=True)
+            host = self.get_personal_host(auth)
+
+        parent_id = YUN139_TEMP_FOLDER_ID.strip() or "/"
+        part_size, part_infos_req = self.make_part_infos(target_total_bytes)
+        create_body = {
+            "contentHash": sha256_hex,
+            "contentHashAlgorithm": "SHA256",
+            "contentType": "application/octet-stream",
+            "parallelUpload": False,
+            "partInfos": part_infos_req,
+            "size": target_total_bytes,
+            "parentFileId": parent_id,
+            "name": video_name,
+            "type": "file",
+            "fileRenameMode": "auto_rename",
+        }
+        resp = self.cloud_request(host + "/file/create", create_body, auth, use_pc_headers=True)
+        data = resp.get("data") or {}
+        fid = data.get("fileId", "")
+        upload_id = data.get("uploadId", "")
+
+        is_rapid = bool((data.get("rapidUpload") and not data.get("partInfos")) or data.get("exist"))
+        if is_rapid:
+            if data.get("rapidUpload") and fid:
+                self._delete_temp_file(fid, auth)
+        else:
+            resp_parts = data.get("partInfos") or []
+            if not resp_parts or not upload_id:
+                raise Exception(f"139 创建分片上传任务失败: {data}")
+
+            progress_lock = threading.Lock()
+            uploaded_bytes = 0
+
+            def _upload_one_part(p_info):
+                nonlocal uploaded_bytes
+                p_num = int(p_info["partNumber"])
+                p_url = p_info["uploadUrl"]
+                offset = (p_num - 1) * part_size
+                expected_len = min(part_size, target_total_bytes - offset)
+
+                if offset < raw_size:
+                    read_from_file = min(expected_len, raw_size - offset)
+                    with open(video_path, "rb") as fp:
+                        fp.seek(offset)
+                        chunk_bytes = fp.read(read_from_file)
+                    if read_from_file < expected_len and junk_data:
+                        chunk_bytes += junk_data[:expected_len - read_from_file]
+                else:
+                    j_off = offset - raw_size
+                    chunk_bytes = junk_data[j_off:j_off + expected_len]
+
+                last_err = None
+                for _ in range(3):
+                    part_sent = 0
+                    try:
+                        def _part_stream():
+                            nonlocal uploaded_bytes, part_sent
+                            step = 1024 * 1024  # 每 1MB 上报一次进度
+                            view = memoryview(chunk_bytes)
+                            for i in range(0, len(chunk_bytes), step):
+                                sub = bytes(view[i:i + step])
+                                yield sub
+                                part_sent += len(sub)
+                                with progress_lock:
+                                    uploaded_bytes += len(sub)
+                                    cur = uploaded_bytes
+                                if progress_cb:
+                                    progress_cb(cur, target_total_bytes)
+
+                        with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=120.0, write=300.0, pool=30.0), trust_env=False, proxy=None) as c:
+                            pr = c.put(p_url, content=_part_stream(), headers={
+                                "Accept": "*/*",
+                                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                                "Connection": "keep-alive",
+                                "Content-Type": "application/octet-stream",
+                                "Content-Length": str(len(chunk_bytes)),
+                                "User-Agent": "Mozilla/5.0"
+                            })
+                            if pr.status_code in (200, 201, 204):
+                                return True
+                            last_err = f"HTTP {pr.status_code}: {pr.text[:100]}"
+                    except Exception as pe:
+                        last_err = str(pe)
+
+                    # 当前分片重试前，回退本轮已累加的字节数，防止进度超过 100%
+                    if part_sent > 0:
+                        with progress_lock:
+                            uploaded_bytes = max(0, uploaded_bytes - part_sent)
+                    time.sleep(2)
+                raise Exception(f"分片 #{p_num} 上传失败: {last_err}")
+
+            max_workers = max(1, min(int(YUN139_UPLOAD_THREADS), len(resp_parts)))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = [pool.submit(_upload_one_part, p) for p in resp_parts]
+                for fut in futs:
+                    fut.result()
+
+            self.cloud_request(host + "/file/complete", {
+                "contentHash": sha256_hex,
+                "contentHashAlgorithm": "SHA256",
+                "fileId": str(fid),
+                "uploadId": str(upload_id),
+            }, auth, use_pc_headers=True)
+
+            self._delete_temp_file(fid, auth)
+
+        cas_payload = {
+            "name": video_name,
+            "size": target_total_bytes,
+            "md5": "",
+            "sliceMd5": "",
+            "sha256": sha256_hex,
+            "create_time": str(int(time.time()))
+        }
+        cas_b64_bytes = base64.b64encode(json.dumps(cas_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        return is_rapid, sha256_hex, target_total_bytes, cas_b64_bytes
+
+direct_139_uploader = Direct139Uploader()
 
 # =================================================================
 # 🤫 日志与全局状态
@@ -2954,6 +3433,20 @@ async def fetch_tmdb_details(cn_title):
         logger.warning(f"⚠️ TMDB 查询异常 [{cn_title}]: {e}")
         
     return datetime.now().strftime("%Y"), 9999
+
+def extract_pure_season(search_text):
+    m = re.search(r'(?i)(?<![a-zA-Z0-9])(?:S|Season[\s._\-]*)0*(\d{1,2})(?=$|[\s._\-\]\)）】E])', search_text)
+    if m: return int(m.group(1))
+    m_cn = re.search(r'第\s*([0-9一二三四五六七八九十]+)\s*[季部]', search_text)
+    if m_cn:
+        val = m_cn.group(1)
+        cn_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+        if val.isdigit(): return int(val)
+        if val in cn_map: return cn_map[val]
+        if val.startswith("十") and len(val) == 2: return 10 + cn_map.get(val[1], 0)
+        if val.endswith("十") and len(val) == 2: return cn_map.get(val[0], 0) * 10
+        if len(val) == 3 and val[1] == "十": return cn_map.get(val[0], 0) * 10 + cn_map.get(val[2], 0)
+    return None
 
 def extract_pure_episode(search_text, drama_anchor=None):
     text = search_text
@@ -3178,6 +3671,266 @@ async def trigger_strm_sync(url, file_name, drive_name):
         await notify_steward_log(f"⚠️ [同步失败]: {e}", level="WARNING")
 
 # =================================================================
+# 🟠 【统一引擎】139 直推接力 (优先官方多线程/秒传，未配置自动回退 5255)
+# =================================================================
+async def upload_to_139_pipeline(local_path, cat, folder_name, folder_season, total_bytes, is_movie, standard_name, status_msg=None):
+    rel_category_path = f"{cat}/{folder_name}" if is_movie else f"{cat}/{folder_name}/Season {folder_season}"
+    final_cloud_dir_139 = f"{CLOUD_DIR_139}/{rel_category_path}"
+    target_full_139 = f"{final_cloud_dir_139}/{standard_name}".replace("//", "/")
+
+    msg_chat_id = status_msg.chat.id if status_msg else COMMAND_CENTER_CHAT
+    msg_139 = None
+    if status_msg:
+        try: msg_139 = await app.send_message(msg_chat_id, f"🚀 **[139 Queue]** `{standard_name}`\n🚦 正在排队，等待前面任务执行完毕...")
+        except: pass
+
+    STAGING_BASE_DIR_139 = "/storage/emulated/0/Download/139cas"
+    sub_path_139 = f"/{rel_category_path}"
+    local_cas_dir_139 = f"{STAGING_BASE_DIR_139}{sub_path_139}"
+    final_cas_path_139 = os.path.join(local_cas_dir_139, f"{standard_name}.cas")
+    sync_url_139 = f"{HARVEST_BASE_URL}/api/trigger_139?path={quote(final_cloud_dir_139)}"
+
+    async with GLOBAL_139_UPLOAD_LOCK:
+        retry_count = 0
+        while os.path.exists(local_path):
+            try:
+                await GLOBAL_PAUSE_EVENT.wait()
+
+                                # 🔥 路线 A：已配置官方凭证 -> 走原生秒传 / 多线程满速直传
+                if direct_139_uploader.is_configured():
+                    if msg_139:
+                        try: await msg_139.edit_text(f"🚀 **[139 Native]** `{standard_name}`\n⚡ 正在计算 SHA256 并执行秒传探测...")
+                        except: pass
+
+                    loop = asyncio.get_running_loop()
+                    up_start_time = time.time()
+                    last_ui_time = up_start_time
+                    last_ui_bytes = 0
+
+                    async def _edit_139_ui(text):
+                        if msg_139:
+                            try: await msg_139.edit_text(text)
+                            except: pass
+
+                    def _on_139_progress(sent, total):
+                        nonlocal last_ui_time, last_ui_bytes
+                        now = time.time()
+                        duration = now - last_ui_time
+                        if duration >= 8.0 or sent >= total:
+                            bytes_diff = max(0, sent - last_ui_bytes)
+                            speed_bps = bytes_diff / duration if duration > 0 else 0
+                            speed_mb = speed_bps / (1024 * 1024)
+                            pct = min(100, int(sent * 100 / total)) if total > 0 else 0
+                            rem_bytes = max(0, total - sent)
+                            eta_sec = rem_bytes / speed_bps if speed_bps > 0 else 0
+                            eta_txt = f"{int(eta_sec // 60)}分{int(eta_sec % 60)}秒" if eta_sec > 60 else f"{int(eta_sec)}秒"
+
+                            last_ui_time = now
+                            last_ui_bytes = sent
+                            ui_text = (
+                                f"🚀 **[139 Native Upload]** `{standard_name}`\n"
+                                f"🚄 线程: **{YUN139_UPLOAD_THREADS}** | 📈 速度: **{speed_mb:.2f} MB/s**\n"
+                                f"⏳ 进度: **{pct}%** | 剩余: **{eta_txt}**"
+                            )
+                            asyncio.run_coroutine_threadsafe(_edit_139_ui(ui_text), loop)
+
+                    is_rapid_139, sha256_139, _, cas_b64_139 = await loop.run_in_executor(
+                        None, direct_139_uploader.upload_and_get_cas, local_path, standard_name, b"", _on_139_progress
+                    )
+
+                    # 1. 本地直接落盘 .cas
+                    os.makedirs(local_cas_dir_139, exist_ok=True)
+                    tmp_cas = f"{final_cas_path_139}.{os.getpid()}.tmp"
+                    with open(tmp_cas, "wb") as fc:
+                        fc.write(cas_b64_139)
+                    os.replace(tmp_cas, final_cas_path_139)
+
+                    # 2. 顺手补传几百字节的 .cas 到 5255 保持云端同步
+                    if OLIST_139_TOKEN:
+                        try:
+                            async with httpx.AsyncClient(timeout=20.0, trust_env=False) as h_cas:
+                                await h_cas.put(
+                                    f"{OLIST_139_URL}/api/fs/put",
+                                    content=cas_b64_139,
+                                    headers={
+                                        "Authorization": OLIST_139_TOKEN,
+                                        "File-Path": quote(f"{target_full_139}.cas"),
+                                        "Content-Length": str(len(cas_b64_139)),
+                                        "Content-Type": "application/octet-stream"
+                                    }
+                                )
+                        except Exception:
+                            pass
+
+                    mode_desc = "⚡ 秒传命中 (0流量)" if is_rapid_139 else f"🚄 {YUN139_UPLOAD_THREADS}线程满速直传"
+                    await notify_steward_log(f"✅ [139原生完毕] `{standard_name}` ({mode_desc}) SHA256: {sha256_139[:8]}...")
+                    if msg_139:
+                        try: await msg_139.edit_text(f"🔗 **[139 CAS Ready]**\n📥 `{standard_name}.cas`\n✅ {mode_desc}，双端 CAS 已就绪！")
+                        except: pass
+
+                    asyncio.create_task(trigger_strm_sync(sync_url_139, f"{standard_name}.cas", "139"))
+                    break
+
+                # 🔥 路线 B：未配置官方凭证 -> 自动回退原 5255 OpenList As-Task 队列
+                put_url = f"{OLIST_139_URL}/api/fs/put"
+                headers = {
+                    "Authorization": OLIST_139_TOKEN,
+                    "File-Path": quote(target_full_139),
+                    "Content-Length": str(total_bytes),
+                    "Content-Type": "application/octet-stream",
+                    "As-Task": "true"
+                }
+
+                start_time = time.time()
+                last_ui_time = start_time
+                last_ui_bytes = 0
+
+                already_queued = False
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as h:
+                        u_resp = await h.get(f"{OLIST_139_URL}/api/admin/task/upload/undone", headers={"Authorization": OLIST_139_TOKEN})
+                        if u_resp.status_code == 200 and u_resp.json().get("code") == 200:
+                            for t in u_resp.json().get("data", []):
+                                if standard_name in t.get("name", ""):
+                                    already_queued = True
+                                    break
+                except: pass
+
+                if not already_queued:
+                    with open(local_path, "rb") as f_upload:
+                        async def file_iter_139():
+                            nonlocal last_ui_time, last_ui_bytes
+                            sent = 0
+                            chunk_size = 1024 * 1024
+                            while True:
+                                await GLOBAL_PAUSE_EVENT.wait()
+                                chunk = f_upload.read(chunk_size)
+                                if not chunk: break
+                                sent += len(chunk)
+                                pct = int(sent * 100 / total_bytes)
+
+                                now = time.time()
+                                duration = now - last_ui_time
+                                if duration >= 8.0 or sent == total_bytes:
+                                    bytes_diff = sent - last_ui_bytes
+                                    speed_bps = bytes_diff / duration if duration > 0 else 0
+                                    speed_mb = speed_bps / (1024 * 1024)
+                                    last_ui_time = now
+                                    last_ui_bytes = sent
+                                    if msg_139:
+                                        try: await msg_139.edit_text(f"🚀 **[139 Local Cache]** `{standard_name}`\n📥 缓冲中... 速度: **{speed_mb:.2f} MB/s**\n⏳ 进度: **{pct}%**")
+                                        except: pass
+                                yield chunk
+
+                        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=None, pool=None), trust_env=False) as h:
+                            resp = await h.put(put_url, content=file_iter_139(), headers=headers)
+
+                    if resp.status_code != 200:
+                        raise Exception(f"HTTP状态码异常: {resp.status_code}")
+                    resp_data = resp.json()
+                    if resp_data.get("code") != 200:
+                        raise Exception(f"API报错: {resp_data.get('message', '未知错误')}")
+                else:
+                    if msg_139:
+                        try: await msg_139.edit_text(f"🔄 **[139 Reconnect]** `{standard_name}`\n云端已有该任务，跳过缓冲，直接无缝接管监控...")
+                        except: pass
+
+                upload_undone_url = f"{OLIST_139_URL}/api/admin/task/upload/undone"
+                clear_done_url = f"{OLIST_139_URL}/api/admin/task/upload/clear_done"
+                poll_fs_url = f"{OLIST_139_URL}/api/fs/get"
+                poll_fs_path = f"{target_full_139}.cas"
+                state_map = {0: "排队中", 1: "运行中", 2: "已完成", 3: "取消中", 4: "已取消", 5: "失败"}
+
+                cloud_start_time = time.time()
+                last_cloud_ui_time = cloud_start_time
+                last_cloud_bytes = 0
+
+                while True:
+                    await asyncio.sleep(5.0)
+                    task_in_undone = False
+                    task_progress = 0.0
+                    raw_state = 1
+
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as h:
+                            undone_resp = await h.get(upload_undone_url, headers={"Authorization": OLIST_139_TOKEN})
+                            if undone_resp.status_code == 200 and undone_resp.json().get("code") == 200:
+                                for t in undone_resp.json().get("data", []):
+                                    if standard_name in t.get("name", ""):
+                                        task_in_undone = True
+                                        task_progress = t.get("progress", 0)
+                                        raw_state = t.get("state", 1)
+                                        break
+                    except: pass
+
+                    if task_in_undone:
+                        now = time.time()
+                        duration = now - last_cloud_ui_time
+                        if duration >= 8.0:
+                            task_state = state_map.get(raw_state, f"未知({raw_state})")
+                            current_bytes = total_bytes * (task_progress / 100.0)
+                            bytes_diff = current_bytes - last_cloud_bytes
+                            speed_bps = bytes_diff / duration if duration > 0 else 0
+                            speed_mb = speed_bps / (1024 * 1024)
+                            rem_bytes = total_bytes - current_bytes
+                            eta_sec = rem_bytes / speed_bps if speed_bps > 0 else 0
+                            eta_txt = f"{int(eta_sec // 60)}分{int(eta_sec % 60)}秒" if eta_sec > 60 else f"{int(eta_sec)}秒"
+
+                            last_cloud_ui_time = now
+                            last_cloud_bytes = current_bytes
+
+                            if msg_139:
+                                try: await msg_139.edit_text(f"☁️ **[139 Cloud Task]** `{standard_name}`\n🚥 状态: **{task_state}**\n📈 云端网速: **{speed_mb:.2f} MB/s**\n⏳ 进度: **{task_progress:.1f}%** | 剩余: **{eta_txt}**")
+                                except: pass
+
+                        if time.time() - cloud_start_time > 14400:
+                            raise Exception("139云端上传任务执行超时！")
+                        continue
+
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as h:
+                            fs_resp = await h.post(poll_fs_url, json={"path": poll_fs_path}, headers={"Authorization": OLIST_139_TOKEN, "Content-Type": "application/json"})
+                            if fs_resp.json().get("code") != 200:
+                                raise Exception("上传任务已消失，且139云端无CAS文件，上传彻底失败")
+                    except Exception as e:
+                        if "彻底失败" in str(e): raise e
+                        raise Exception(f"校验139云端CAS文件异常: {e}")
+                    break
+
+                try:
+                    async with httpx.AsyncClient(timeout=5.0) as h:
+                        await h.post(clear_done_url, headers={"Authorization": OLIST_139_TOKEN})
+                except: pass
+
+                try:
+                    os.makedirs(local_cas_dir_139, exist_ok=True)
+                    asyncio.create_task(bg_fetch_cas_task(
+                        cas_target_full=poll_fs_path,
+                        final_cas_path=final_cas_path_139,
+                        sub_path=sub_path_139,
+                        cas_file_name=f"{standard_name}.cas",
+                        status_msg=msg_139,
+                        olist_url=OLIST_139_URL,
+                        olist_token=OLIST_139_TOKEN,
+                        drive_name="139",
+                        sync_url=sync_url_139
+                    ))
+                except: pass
+                break
+
+            except Exception as e:
+                retry_count += 1
+                delay = 120 if retry_count == 1 else (300 if retry_count == 2 else (600 if retry_count == 3 else (900 if retry_count == 4 else 1800)))
+                if msg_139 and retry_count < 5:
+                    try: await msg_139.edit_text(f"⚠️ **[139 Error]** `{standard_name}`\n❌ 报错: `{str(e)[:50]}`\n⏳ 等待重试 ({retry_count}/5)...")
+                    except: pass
+                elif retry_count == 5 and msg_139:
+                    try: await msg_139.edit_text(f"⚠️ **[139 Retry]** `{standard_name}`\n已失败5次，转入后台静默重试。")
+                    except: pass
+                await notify_steward_log(f"⚠️ [139上传重试] {standard_name}: {str(e)[:100]}, 等待 {delay}s", level="WARNING")
+                await asyncio.sleep(delay)
+
+# =================================================================
 # 🚀 【磁力专属】后台双轨接力直推
 # =================================================================
 async def magnet_upload_task(local_path, target_dir_189, cat, folder_name, folder_season, total_bytes, clean_base, file_season, ep_num, is_movie, standard_name, version_suffix="", status_msg=None, original_gid=None, enable_139=False, skip_189=False, enable_xm=False):
@@ -3281,192 +4034,15 @@ async def magnet_upload_task(local_path, target_dir_189, cat, folder_name, folde
                 try: await msg_189.edit_text(f"⏭️ **[Skip 189]** `{standard_name}`\n已指定仅推 139，直接切入队列...")
                 except: pass
 
-        # ----- 阶段 2：139 直推接力 (云端排队) -----
+        # ----- 阶段 2：139 直推接力 -----
         if enable_139 and os.path.exists(local_path):
-            rel_category_path = f"{cat}/{folder_name}" if is_movie else f"{cat}/{folder_name}/Season {folder_season}"
-            final_cloud_dir_139 = f"{CLOUD_DIR_139}/{rel_category_path}" 
-            target_full_139 = f"{final_cloud_dir_139}/{standard_name}".replace("//", "/")
-            
-            msg_chat_id = msg_189.chat.id if msg_189 else COMMAND_CENTER_CHAT
-            msg_139 = None
-            if msg_189:
-                try: msg_139 = await app.send_message(msg_chat_id, f"🚀 **[139 Queue]** `{standard_name}`\n🚦 正在排队，等待前面任务执行完毕...")
-                except: pass
-                
-            async with GLOBAL_139_UPLOAD_LOCK:
-                retry_count = 0
-                while os.path.exists(local_path):
-                    try:
-                        put_url = f"{OLIST_139_URL}/api/fs/put"
-                        headers = {
-                            "Authorization": OLIST_139_TOKEN, 
-                            "File-Path": quote(target_full_139), 
-                            "Content-Length": str(total_bytes), 
-                            "Content-Type": "application/octet-stream",
-                            "As-Task": "true" 
-                        }
-                        
-                        start_time = time.time()
-                        last_ui_time = start_time
-                        last_ui_bytes = 0
-                        
-                        already_queued = False
-                        try:
-                            async with httpx.AsyncClient(timeout=10.0) as h:
-                                u_resp = await h.get(f"{OLIST_139_URL}/api/admin/task/upload/undone", headers={"Authorization": OLIST_139_TOKEN})
-                                if u_resp.status_code == 200 and u_resp.json().get("code") == 200:
-                                    for t in u_resp.json().get("data", []):
-                                        if standard_name in t.get("name", ""):
-                                            already_queued = True
-                                            break
-                        except: pass
-
-                        if not already_queued:
-                            with open(local_path, "rb") as f_upload:
-                                async def file_iter_139():
-                                    nonlocal last_ui_time, last_ui_bytes
-                                    sent = 0
-                                    chunk_size = 1024 * 1024
-                                    while True:
-                                        await GLOBAL_PAUSE_EVENT.wait()  # 🔥 拦截 139 上传
-                                        chunk = f_upload.read(chunk_size)
-                                        if not chunk: break
-                                        sent += len(chunk)
-                                        pct = int(sent * 100 / total_bytes)
-                                        
-                                        now = time.time()
-                                        duration = now - last_ui_time
-                                        if duration >= 8.0 or sent == total_bytes:
-                                            bytes_diff = sent - last_ui_bytes
-                                            speed_bps = bytes_diff / duration if duration > 0 else 0
-                                            speed_mb = speed_bps / (1024 * 1024)
-                                            last_ui_time = now
-                                            last_ui_bytes = sent
-                                            if msg_139:
-                                                try: await msg_139.edit_text(f"🚀 **[139 Local Cache]** `{standard_name}`\n📥 缓冲中... 速度: **{speed_mb:.2f} MB/s**\n⏳ 进度: **{pct}%**")
-                                                except: pass
-                                        yield chunk
-                                
-                                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=None, pool=None), trust_env=False) as h:
-                                    resp = await h.put(put_url, content=file_iter_139(), headers=headers)
-                            
-                            if resp.status_code != 200:
-                                raise Exception(f"HTTP状态码异常: {resp.status_code}")
-                            resp_data = resp.json()
-                            if resp_data.get("code") != 200:
-                                raise Exception(f"API报错: {resp_data.get('message', '未知错误')}")
-                        else:
-                            if msg_139:
-                                try: await msg_139.edit_text(f"🔄 **[139 Reconnect]** `{standard_name}`\n云端已有该任务，跳过缓冲，直接无缝接管监控...")
-                                except: pass
-
-                        upload_undone_url = f"{OLIST_139_URL}/api/admin/task/upload/undone"
-                        clear_done_url = f"{OLIST_139_URL}/api/admin/task/upload/clear_done"
-                        poll_fs_url = f"{OLIST_139_URL}/api/fs/get"
-                        poll_fs_path = f"{target_full_139}.cas"
-                        state_map = {0: "排队中", 1: "运行中", 2: "已完成", 3: "取消中", 4: "已取消", 5: "失败"}
-                        
-                        cloud_start_time = time.time()
-                        last_cloud_ui_time = cloud_start_time
-                        last_cloud_bytes = 0
-                        
-                        while True:
-                            await asyncio.sleep(5.0)
-                            task_in_undone = False
-                            task_progress = 0.0
-                            raw_state = 1
-                            
-                            try:
-                                async with httpx.AsyncClient(timeout=10.0) as h:
-                                    undone_resp = await h.get(upload_undone_url, headers={"Authorization": OLIST_139_TOKEN})
-                                    if undone_resp.status_code == 200 and undone_resp.json().get("code") == 200:
-                                        tasks = undone_resp.json().get("data", [])
-                                        for t in tasks:
-                                            if standard_name in t.get("name", ""):
-                                                task_in_undone = True
-                                                task_progress = t.get("progress", 0)
-                                                raw_state = t.get("state", 1)
-                                                break
-                            except: pass
-                                
-                            if task_in_undone:
-                                now = time.time()
-                                duration = now - last_cloud_ui_time
-                                if duration >= 8.0:
-                                    task_state = state_map.get(raw_state, f"未知({raw_state})")
-                                    current_bytes = total_bytes * (task_progress / 100.0)
-                                    bytes_diff = current_bytes - last_cloud_bytes
-                                    speed_bps = bytes_diff / duration if duration > 0 else 0
-                                    speed_mb = speed_bps / (1024 * 1024)
-                                    rem_bytes = total_bytes - current_bytes
-                                    eta_sec = rem_bytes / speed_bps if speed_bps > 0 else 0
-                                    eta_txt = f"{int(eta_sec // 60)}分{int(eta_sec % 60)}秒" if eta_sec > 60 else f"{int(eta_sec)}秒"
-                                    
-                                    last_cloud_ui_time = now
-                                    last_cloud_bytes = current_bytes
-                                    
-                                    if msg_139:
-                                        try: await msg_139.edit_text(f"☁️ **[139 Cloud Task]** `{standard_name}`\n🚥 状态: **{task_state}**\n📈 云端网速: **{speed_mb:.2f} MB/s**\n⏳ 进度: **{task_progress:.1f}%** | 剩余: **{eta_txt}**")
-                                        except: pass
-                                        
-                                if time.time() - cloud_start_time > 14400: 
-                                    raise Exception("139云端上传任务执行超时！")
-                                continue
-                                
-                            try:
-                                async with httpx.AsyncClient(timeout=10.0) as h:
-                                    fs_resp = await h.post(poll_fs_url, json={"path": poll_fs_path}, headers={"Authorization": OLIST_139_TOKEN, "Content-Type": "application/json"})
-                                    fs_data = fs_resp.json()
-                                    if fs_data.get("code") == 200:
-                                        pass 
-                                    else:
-                                        raise Exception("上传任务已消失，且139云端无CAS文件，上传彻底失败")
-                            except Exception as e:
-                                if "彻底失败" in str(e): raise e
-                                raise Exception(f"校验139云端CAS文件异常: {e}")
-                            break 
-                            
-                        try:
-                            async with httpx.AsyncClient(timeout=5.0) as h:
-                                await h.post(clear_done_url, headers={"Authorization": OLIST_139_TOKEN})
-                        except: pass
-
-                        try:
-                            STAGING_BASE_DIR_139 = "/storage/emulated/0/Download/139cas"
-                            sub_path_139 = f"/{rel_category_path}"
-                            local_cas_dir_139 = f"{STAGING_BASE_DIR_139}{sub_path_139}"
-                            os.makedirs(local_cas_dir_139, exist_ok=True)
-                            final_cas_path_139 = os.path.join(local_cas_dir_139, f"{standard_name}.cas")
-                            
-                            sync_url_139 = f"{HARVEST_BASE_URL}/api/trigger_139?path={quote(final_cloud_dir_139)}"
-                            
-                            asyncio.create_task(bg_fetch_cas_task(
-                                cas_target_full=poll_fs_path, 
-                                final_cas_path=final_cas_path_139, 
-                                sub_path=sub_path_139, 
-                                cas_file_name=f"{standard_name}.cas", 
-                                status_msg=msg_139, 
-                                olist_url=OLIST_139_URL, 
-                                olist_token=OLIST_139_TOKEN, 
-                                drive_name="139",
-                                sync_url=sync_url_139
-                            ))
-                        except: pass
-                        break 
-                        
-                    except Exception as e:
-                        retry_count += 1
-                        delay = 120 if retry_count == 1 else (300 if retry_count == 2 else (600 if retry_count == 3 else (900 if retry_count == 4 else 1800)))
-                        if msg_139 and retry_count < 5:
-                            try: await msg_139.edit_text(f"⚠️ **[139 Error]** `{standard_name}`\n❌ 报错: `{str(e)[:50]}`\n⏳ 等待重试 ({retry_count}/5)...")
-                            except: pass
-                        elif retry_count == 5 and msg_139:
-                            try: await msg_139.edit_text(f"⚠️ **[139 Retry]** `{standard_name}`\n已失败5次，转入后台静默重试。")
-                            except: pass
-                        await notify_steward_log(f"⚠️ [139上传重试] {standard_name}: {str(e)[:100]}, 等待 {delay}s", level="WARNING")
-                        await asyncio.sleep(delay)
-            
+            await upload_to_139_pipeline(
+                local_path=local_path, cat=cat, folder_name=folder_name,
+                folder_season=folder_season, total_bytes=total_bytes,
+                is_movie=is_movie, standard_name=standard_name, status_msg=msg_189
+            )
         success_msg = f"🎉 **[All Finish]** ➔ `{standard_name}`\n✅ 该文件已成功推送，释放本地空间！"
+
         if msg_189:
             try: await msg_189.edit_text(success_msg)
             except: pass
@@ -3571,192 +4147,15 @@ async def bg_upload_retry_task(local_path, target_dir_189, cat, folder_name, fol
                 await notify_steward_log(f"⚠️ [上传重试] {standard_name}: {str(e)[:100]}, 等待 {delay}s", level="WARNING")
                 await asyncio.sleep(delay)
 
-        # ----- 阶段 2：139 直推接力 (云端排队) -----
+        # ----- 阶段 2：139 直推接力 -----
         if enable_139 and os.path.exists(local_path):
-            rel_category_path = f"{cat}/{folder_name}" if is_movie else f"{cat}/{folder_name}/Season {folder_season}"
-            final_cloud_dir_139 = f"{CLOUD_DIR_139}/{rel_category_path}" 
-            target_full_139 = f"{final_cloud_dir_139}/{standard_name}".replace("//", "/")
-            
-            msg_chat_id = msg_189.chat.id if msg_189 else COMMAND_CENTER_CHAT
-            msg_139 = None
-            if msg_189:
-                try: msg_139 = await app.send_message(msg_chat_id, f"🚀 **[139 Queue]** `{standard_name}`\n🚦 正在排队，等待前面任务执行完毕...")
-                except: pass
-                
-            async with GLOBAL_139_UPLOAD_LOCK:
-                retry_count = 0
-                while os.path.exists(local_path):
-                    try:
-                        put_url = f"{OLIST_139_URL}/api/fs/put"
-                        headers = {
-                            "Authorization": OLIST_139_TOKEN, 
-                            "File-Path": quote(target_full_139), 
-                            "Content-Length": str(total_bytes), 
-                            "Content-Type": "application/octet-stream",
-                            "As-Task": "true" 
-                        }
-                        
-                        start_time = time.time()
-                        last_ui_time = start_time
-                        last_ui_bytes = 0
-                        
-                        already_queued = False
-                        try:
-                            async with httpx.AsyncClient(timeout=10.0) as h:
-                                u_resp = await h.get(f"{OLIST_139_URL}/api/admin/task/upload/undone", headers={"Authorization": OLIST_139_TOKEN})
-                                if u_resp.status_code == 200 and u_resp.json().get("code") == 200:
-                                    for t in u_resp.json().get("data", []):
-                                        if standard_name in t.get("name", ""):
-                                            already_queued = True
-                                            break
-                        except: pass
-
-                        if not already_queued:
-                            with open(local_path, "rb") as f_upload:
-                                async def file_iter_139():
-                                    nonlocal last_ui_time, last_ui_bytes
-                                    sent = 0
-                                    chunk_size = 1024 * 1024
-                                    while True:
-                                        await GLOBAL_PAUSE_EVENT.wait()  # 🔥 拦截 139 上传
-                                        chunk = f_upload.read(chunk_size)
-                                        if not chunk: break
-                                        sent += len(chunk)
-                                        pct = int(sent * 100 / total_bytes)
-                                        
-                                        now = time.time()
-                                        duration = now - last_ui_time
-                                        if duration >= 8.0 or sent == total_bytes:
-                                            bytes_diff = sent - last_ui_bytes
-                                            speed_bps = bytes_diff / duration if duration > 0 else 0
-                                            speed_mb = speed_bps / (1024 * 1024)
-                                            last_ui_time = now
-                                            last_ui_bytes = sent
-                                            if msg_139:
-                                                try: await msg_139.edit_text(f"🚀 **[139 Local Cache]** `{standard_name}`\n📥 缓冲中... 速度: **{speed_mb:.2f} MB/s**\n⏳ 进度: **{pct}%**")
-                                                except: pass
-                                        yield chunk
-                                
-                                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=None, pool=None), trust_env=False) as h:
-                                    resp = await h.put(put_url, content=file_iter_139(), headers=headers)
-                            
-                            if resp.status_code != 200:
-                                raise Exception(f"HTTP状态码异常: {resp.status_code}")
-                            resp_data = resp.json()
-                            if resp_data.get("code") != 200:
-                                raise Exception(f"API报错: {resp_data.get('message', '未知错误')}")
-                        else:
-                            if msg_139:
-                                try: await msg_139.edit_text(f"🔄 **[139 Reconnect]** `{standard_name}`\n云端已有该任务，跳过缓冲，直接无缝接管监控...")
-                                except: pass
-
-                        upload_undone_url = f"{OLIST_139_URL}/api/admin/task/upload/undone"
-                        clear_done_url = f"{OLIST_139_URL}/api/admin/task/upload/clear_done"
-                        poll_fs_url = f"{OLIST_139_URL}/api/fs/get"
-                        poll_fs_path = f"{target_full_139}.cas"
-                        state_map = {0: "排队中", 1: "运行中", 2: "已完成", 3: "取消中", 4: "已取消", 5: "失败"}
-                        
-                        cloud_start_time = time.time()
-                        last_cloud_ui_time = cloud_start_time
-                        last_cloud_bytes = 0
-                        
-                        while True:
-                            await asyncio.sleep(5.0)
-                            task_in_undone = False
-                            task_progress = 0.0
-                            raw_state = 1
-                            
-                            try:
-                                async with httpx.AsyncClient(timeout=10.0) as h:
-                                    undone_resp = await h.get(upload_undone_url, headers={"Authorization": OLIST_139_TOKEN})
-                                    if undone_resp.status_code == 200 and undone_resp.json().get("code") == 200:
-                                        tasks = undone_resp.json().get("data", [])
-                                        for t in tasks:
-                                            if standard_name in t.get("name", ""):
-                                                task_in_undone = True
-                                                task_progress = t.get("progress", 0)
-                                                raw_state = t.get("state", 1)
-                                                break
-                            except: pass
-                                
-                            if task_in_undone:
-                                now = time.time()
-                                duration = now - last_cloud_ui_time
-                                if duration >= 8.0:
-                                    task_state = state_map.get(raw_state, f"未知({raw_state})")
-                                    current_bytes = total_bytes * (task_progress / 100.0)
-                                    bytes_diff = current_bytes - last_cloud_bytes
-                                    speed_bps = bytes_diff / duration if duration > 0 else 0
-                                    speed_mb = speed_bps / (1024 * 1024)
-                                    rem_bytes = total_bytes - current_bytes
-                                    eta_sec = rem_bytes / speed_bps if speed_bps > 0 else 0
-                                    eta_txt = f"{int(eta_sec // 60)}分{int(eta_sec % 60)}秒" if eta_sec > 60 else f"{int(eta_sec)}秒"
-                                    
-                                    last_cloud_ui_time = now
-                                    last_cloud_bytes = current_bytes
-                                    
-                                    if msg_139:
-                                        try: await msg_139.edit_text(f"☁️ **[139 Cloud Task]** `{standard_name}`\n🚥 状态: **{task_state}**\n📈 云端网速: **{speed_mb:.2f} MB/s**\n⏳ 进度: **{task_progress:.1f}%** | 剩余: **{eta_txt}**")
-                                        except: pass
-                                        
-                                if time.time() - cloud_start_time > 14400: 
-                                    raise Exception("139云端上传任务执行超时！")
-                                continue
-                                
-                            try:
-                                async with httpx.AsyncClient(timeout=10.0) as h:
-                                    fs_resp = await h.post(poll_fs_url, json={"path": poll_fs_path}, headers={"Authorization": OLIST_139_TOKEN, "Content-Type": "application/json"})
-                                    fs_data = fs_resp.json()
-                                    if fs_data.get("code") == 200:
-                                        pass 
-                                    else:
-                                        raise Exception("上传任务已消失，且139云端无CAS文件，上传彻底失败")
-                            except Exception as e:
-                                if "彻底失败" in str(e): raise e
-                                raise Exception(f"校验139云端CAS文件异常: {e}")
-                            break 
-                            
-                        try:
-                            async with httpx.AsyncClient(timeout=5.0) as h:
-                                await h.post(clear_done_url, headers={"Authorization": OLIST_139_TOKEN})
-                        except: pass
-
-                        try:
-                            STAGING_BASE_DIR_139 = "/storage/emulated/0/Download/139cas"
-                            sub_path_139 = f"/{rel_category_path}"
-                            local_cas_dir_139 = f"{STAGING_BASE_DIR_139}{sub_path_139}"
-                            os.makedirs(local_cas_dir_139, exist_ok=True)
-                            final_cas_path_139 = os.path.join(local_cas_dir_139, f"{standard_name}.cas")
-                            
-                            sync_url_139 = f"{HARVEST_BASE_URL}/api/trigger_139?path={quote(final_cloud_dir_139)}"
-                            
-                            asyncio.create_task(bg_fetch_cas_task(
-                                cas_target_full=poll_fs_path, 
-                                final_cas_path=final_cas_path_139, 
-                                sub_path=sub_path_139, 
-                                cas_file_name=f"{standard_name}.cas", 
-                                status_msg=msg_139, 
-                                olist_url=OLIST_139_URL, 
-                                olist_token=OLIST_139_TOKEN, 
-                                drive_name="139",
-                                sync_url=sync_url_139
-                            ))
-                        except: pass
-                        break 
-                        
-                    except Exception as e:
-                        retry_count += 1
-                        delay = 120 if retry_count == 1 else (300 if retry_count == 2 else (600 if retry_count == 3 else (900 if retry_count == 4 else 1800)))
-                        if msg_139 and retry_count < 5:
-                            try: await msg_139.edit_text(f"⚠️ **[139 Error]** `{standard_name}`\n❌ 报错: `{str(e)[:50]}`\n⏳ 等待重试 ({retry_count}/5)...")
-                            except: pass
-                        elif retry_count == 5 and msg_139:
-                            try: await msg_139.edit_text(f"⚠️ **[139 Retry]** `{standard_name}`\n已失败5次，转入后台静默重试。")
-                            except: pass
-                        await notify_steward_log(f"⚠️ [139上传重试] {standard_name}: {str(e)[:100]}, 等待 {delay}s", level="WARNING")
-                        await asyncio.sleep(delay)
-            
+            await upload_to_139_pipeline(
+                local_path=local_path, cat=cat, folder_name=folder_name,
+                folder_season=folder_season, total_bytes=total_bytes,
+                is_movie=is_movie, standard_name=standard_name, status_msg=msg_189
+            )
         success_msg = f"🎉 **[All Finish]** ➔ `{standard_name}`\n✅ 该文件已成功推送，释放本地空间！"
+
         if msg_189:
             try: await msg_189.edit_text(success_msg)
             except: pass
@@ -4425,11 +4824,12 @@ async def manage_system_commands(client, message):
 
     if command == "sub":
         args = message.command[1:]
-        if len(args) < 2: return await message.reply_text("⚠️ 语法：`/sub [剧名] [分类] [频率] [v=版本] [f=参数] [end=完结集数] [可选:年份/季数] [c139] [xm]` ")
+        if len(args) < 2: return await message.reply_text("⚠️ 语法：`/sub [剧名] [分类] [频率] [v=版本] [f=参数] [end=完结集数] [可选:年份/季数] [c139] [xm] [锁季]` ")
         
-        # 🔥 拦截 c139 和 xm(洗码) 标识
+        # 🔥 拦截 c139、xm(洗码) 和 锁季 标识
         enable_139 = False
         enable_xm = False
+        strict_season = False
         for i in range(len(args)-1, -1, -1):
             arg_lower = args[i].lower()
             if arg_lower == "c139":
@@ -4437,6 +4837,9 @@ async def manage_system_commands(client, message):
                 args.pop(i)
             elif arg_lower == "xm":
                 enable_xm = True
+                args.pop(i)
+            elif arg_lower in ["锁季", "strict"]:
+                strict_season = True
                 args.pop(i)
 
         cat_idx = next((i for i, arg in enumerate(args) if any(arg.startswith(c) for c in STANDARD_CATS)), -1)
@@ -4508,7 +4911,7 @@ async def manage_system_commands(client, message):
                 "category": category, "folder_season": folder_season, "file_season": file_season, 
                 "min_ep": min_ep, "min_mb": min_mb, "max_mb": max_mb, "frequency": frequency,
                 "year": custom_year, "end_ep": end_ep, "enable_139": enable_139,
-                "enable_xm": enable_xm  # 🔥 新增洗码状态
+                "enable_xm": enable_xm, "strict_season": strict_season
             }
             
         with open(TG_LISTENER_DB, "w", encoding="utf-8") as f: json.dump(config, f, ensure_ascii=False, indent=4)
@@ -4734,8 +5137,14 @@ async def media_routing_gateway(client, message):
 
             db_version, db_file_version = route_info.get("version", ""), route_info.get("file_version", "")
             search_kw = route_info.get("search_kw", drama_key)
+            msg_season = extract_pure_season(text_to_scan)
+            target_file_season = route_info.get("file_season", route_info.get("folder_season", 1))
+            if route_info.get("strict_season", False):
+                if msg_season != target_file_season: return
+            elif msg_season is not None and msg_season != target_file_season:
+                return
             ep_num = extract_pure_episode(text_to_scan, drama_anchor=search_kw)
-            if ep_num is not None and ep_num < route_info.get("min_ep", 1): return 
+            if ep_num is not None and (ep_num < route_info.get("min_ep", 1) or ep_num > route_info.get("end_ep", 9999)): return 
             
             min_mb, max_mb = route_info.get("min_mb", 0), route_info.get("max_mb", 999999)
             file_size_mb = media.file_size / (1024 * 1024) if getattr(media, "file_size", 0) else 0
@@ -4792,7 +5201,8 @@ async def media_routing_gateway(client, message):
             file_season = route_info.get("file_season", folder_season)
             year = route_info.get("year")
             if not year: year, _ = await fetch_tmdb_details(search_kw)
-            
+            is_movie = "电影" in route_info.get("category", "") or route_info.get("category", "") in ["演唱会", "纪录片"]
+
             # 🔥 补丁：前台雷达同步剧场版/特别篇判定，防止由于没提取到集数在网关处就被当成垃圾扔掉
             if not is_movie:
                 # 💎 修复超级误杀坑：必须是独立的 ova 或 sp 单词，绝不能匹配到 supernova 或 support！
@@ -5212,6 +5622,7 @@ async def sweep_existing_history(client, chat_id, drama_key, category, folder_se
         db_version, db_file_version, end_ep = d_info.get("version", ""), d_info.get("file_version", ""), d_info.get("end_ep", 9999)
         enable_139 = d_info.get("enable_139", False)
         enable_xm = d_info.get("enable_xm", False)  # 🔥 修复：把洗码标记从数据库里挖出来！
+        strict_season = d_info.get("strict_season", False)
         
         if not year: year, _ = await fetch_tmdb_details(search_kw)
         
@@ -5231,8 +5642,14 @@ async def sweep_existing_history(client, chat_id, drama_key, category, folder_se
                             skip_due_to_exclusive = True; break
                 if skip_due_to_exclusive: continue
                 
+                msg_season = extract_pure_season(text_to_scan)
+                if strict_season:
+                    if msg_season != file_season: continue
+                elif msg_season is not None and msg_season != file_season:
+                    continue
                 ep_num = extract_pure_episode(text_to_scan, drama_anchor=search_kw)
-                if ep_num is None or ep_num < min_ep: continue
+                if ep_num is None or ep_num < min_ep or ep_num > end_ep: continue
+
                 file_size_mb = media.file_size / (1024 * 1024) if getattr(media, "file_size", 0) else 0
                 if not (min_mb <= file_size_mb <= max_mb): continue
                 
@@ -5273,8 +5690,25 @@ async def smart_patrol_daemon(client):
                     asyncio.create_task(sweep_existing_history(client, chat_id, drama_name, d_info.get("category", "未分类"), fo_s, f_s, d_info.get("min_ep", 1), d_info.get("min_mb", 0), d_info.get("max_mb", 999999), 10, d_info.get("year")))
         except: await asyncio.sleep(60)
 
+async def heartbeat_watchdog(client):
+    """挂机防假死看门狗：每 5 分钟心跳检测一次"""
+    await asyncio.sleep(60) 
+    while True:
+        try:
+            await asyncio.wait_for(client.get_me(), timeout=15.0)
+        except Exception as e:
+            try:
+                await notify_steward_log(f"💀 [看门狗] 检测到挂机假死，触发 PM2 强制重启: {str(e)}")
+            except: pass
+            os._exit(1)
+        
+        await asyncio.sleep(300)
+
 async def startup_catchup_sweep(client):
     await asyncio.sleep(5)
+    # 👇 加在这里！趁着开机自检，顺手把防假死看门狗放出来
+    asyncio.create_task(heartbeat_watchdog(client))
+
     try:
         config = load_listener_config()
         channels = config.get("trusted_channels", {})

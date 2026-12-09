@@ -197,6 +197,12 @@ DEFAULT_CONFIG = {
     "server_host": "https://play.363689.xyz",
     "delete_delay": 600,
     "shield_delay": 2700,
+    "link_expire": 120,
+    "upload_189_mode": "native",
+    "upload_189_fallback_openlist": "true",
+    "upload_189_threads": 4,
+    "upload_139_mode": "native",
+    "upload_139_fallback_openlist": "true",
     "cloud_strategy": "hash", 
     "force_mode_b": "false",
     "openlist_host": "http://127.0.0.1:5244",
@@ -352,7 +358,7 @@ def dispatch_log(log_entry):
         "[网络嗅探]",
         "[原生直通]",
         "[状态请求]",
-        "秒传命中]",
+        "文件复用]",
         "秒传成功]",
         "秒传就绪]",
         "开始调度]",
@@ -392,7 +398,8 @@ def dispatch_log(log_entry):
         "洗码",
         "投递箱",
         "后续触发",
-        "CAS嗅探启动"
+        "CAS嗅探启动",
+        "无痕秒传"
     ]
 
     if any(k in msg for k in play_features) and not any(k in msg for k in exclude_features):
@@ -436,7 +443,7 @@ def send_push(title, content):
             tg_proxy = cfg.get('tg_proxy', '').strip()
             proxy_config = {"http": tg_proxy, "https": tg_proxy} if tg_proxy else None
             try: 
-                requests.post(f"https://api.telegram.org/bot{cfg['tg_bot_token']}/sendMessage", data={"chat_id": cfg['tg_chat_id'], "text": f"🚨 <b>{title}</b>\n\n{content.replace('<br>', '\n')}", "parse_mode": "HTML"}, proxies=proxy_config, timeout=5)
+                tg_text = content.replace('<br>', '\n'); requests.post(f"https://api.telegram.org/bot{cfg['tg_bot_token']}/sendMessage", data={"chat_id": cfg['tg_chat_id'], "text": f"🚨 <b>{title}</b>\n\n{tg_text}", "parse_mode": "HTML"}, proxies=proxy_config, timeout=5)
             except Exception as e: 
                 logger.error(f"❌ TG推送失败: {e} (当前代理: {tg_proxy or '直连'})")
     threading.Thread(target=_do_push, daemon=True).start()
@@ -488,19 +495,62 @@ class Cloud189AuthEngine:
             else: raise Exception("接口未返回 sessionKey")
         else: raise Exception(result['msg'])
 
-# 🌟 全局缓存：记录文件最后修改时间和凭证
-cookie_cache = {"sk": "", "cookie_str": "", "mtime": 0}
+# 🌟 全局缓存：记录文件最后修改时间和凭证（支持卡槽 1~4 独立 cookies_X.json 及卡槽 4 兼容 cookies.json）
+cookie_cache = {}
+_189_login_cooldown = {}
+_189_cooldown_lock = threading.Lock()
+_189_qr_sessions = {}
+_189_qr_lock = threading.Lock()
 
-def get_auto189_credentials():
-    global cookie_cache
-    cookie_file = os.path.join(DB_DIR, "cookies.json")
-    if not os.path.exists(cookie_file): 
+def parse_cookie_header_to_dict(cookie_str):
+    cookies = {}
+    if not cookie_str:
+        return cookies
+    raw = str(cookie_str).strip()
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return {str(k).strip(): str(v).strip() for k, v in obj.items() if str(k).strip()}
+        except Exception:
+            pass
+    for part in raw.replace("\n", ";").split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k = k.strip()
+            if k:
+                cookies[k] = v.strip()
+    return cookies
+
+def validate_189_cookie_and_get_sk(cookie_input, source="手动Cookie"):
+    cookie_dict = parse_cookie_header_to_dict(cookie_input)
+    if not cookie_dict:
+        return "", ""
+    session = requests.Session()
+    session.headers = {'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept": "application/json;charset=UTF-8"}
+    session.cookies.update(cookie_dict)
+    sk = get_session_key_via_api(session, source) or ""
+    if sk:
+        merged = dict(cookie_dict)
+        for c in session.cookies:
+            merged[c.name] = c.value
+        cookie_str = "; ".join([f"{k}={v}" for k, v in merged.items()])
+        return sk, cookie_str
+    return "", ""
+
+def get_auto189_credentials(slot_idx=3):
+    candidates = [os.path.join(DB_DIR, f"cookies_{slot_idx+1}.json")]
+    if slot_idx == 3:
+        candidates.append(os.path.join(DB_DIR, "cookies.json"))
+    cookie_file = next((p for p in candidates if os.path.exists(p)), None)
+    if not cookie_file:
         return "", ""
     
     current_mtime = os.path.getmtime(cookie_file)
-    
-    if cookie_cache["mtime"] == current_mtime and cookie_cache["sk"]:
-        return cookie_cache["sk"], cookie_cache["cookie_str"]
+    cached = cookie_cache.get(cookie_file)
+    if cached and cached.get("mtime") == current_mtime and cached.get("sk"):
+        return cached["sk"], cached["cookie_str"]
         
     session = requests.Session()
     try:
@@ -508,17 +558,16 @@ def get_auto189_credentials():
             cookie_dict = json.load(f)
             session.cookies.update(cookie_dict)
             
-        sk = get_session_key_via_api(session, "外部同步大号") or ""
+        sk = get_session_key_via_api(session, f"外部同步卡槽{slot_idx+1}") or ""
         
         if sk:
             cookie_str = "; ".join([f"{k}={v}" for k, v in cookie_dict.items()])
-            cookie_cache["sk"] = sk
-            cookie_cache["cookie_str"] = cookie_str
-            cookie_cache["mtime"] = current_mtime
+            cookie_cache[cookie_file] = {"sk": sk, "cookie_str": cookie_str, "mtime": current_mtime}
             return sk, cookie_str
         else:
             if os.path.exists(cookie_file): os.remove(cookie_file)
-            logger.warning("❌ [外部凭证] 新 Cookie 无效已被天翼云拒绝，已粉碎文件等待外部脚本重建！")
+            cookie_cache.pop(cookie_file, None)
+            logger.warning(f"❌ [外部凭证] 卡槽 {slot_idx+1} Cookie 无效已被天翼云拒绝，已清理等待更新！")
             return "", ""
     except Exception as e: 
         logger.error(f"❌ [外部凭证] 读取异常: {e}")
@@ -537,27 +586,120 @@ def read_config():
     except: pass
     return cfg
 
-def refresh_account_logic(slot_idx, cfg):
+def is_189_auth_error(err_or_msg):
+    """精准识别天翼云真正的鉴权/凭证失效，过滤掉报错里自带的 sessionKey=.../requestId=... 上下文参数，杜绝误判重登"""
+    s = str(err_or_msg or "")
+    low = s.lower()
+    if "auth_fail" in low:
+        return True
+    # 剥离天翼云业务报错里常附带的追踪字段（如 sessionKey=xxx, requestId=xxx, parentId=xxx）
+    cleaned = re.sub(r'(?:sessionkey|requestid|parentid|fileid|familyid)\s*=\s*[^,\s;}"\']+', '', low)
+    auth_keywords = (
+        "invalidsession", "invalid session", "session invalid", "session expired",
+        "session timeout", "session is null", "no session", "sessionkey is invalid",
+        "session失效", "会话失效", "会话过期",
+        "notlogin", "not login", "unlogin", "userinvalidopen", "未登录",
+        "privatekey", "check ip error", "cookiesip"
+    )
+    if any(k in cleaned for k in auth_keywords):
+        return True
+    if re.search(r'(?:res_code|code)["\']?\s*[:=]\s*["\']?111\b', cleaned):
+        return True
+    return False
+
+def is_189_ip_mismatch_error(err_or_msg):
+    low = str(err_or_msg or "").lower()
+    return ("check ip error" in low) or ("cookiesip" in low)
+
+def _calc_rsa_expire_ts(res):
+    now = time.time()
+    try:
+        exp = float(res.get('expire', 0))
+        if exp > 1e12:
+            exp /= 1000.0
+        if exp > now + 180:
+            return exp - 120
+    except Exception:
+        pass
+    return now + 1800
+
+def _clear_slot_cooldown_and_rsa(slot_idx):
+    with _189_cooldown_lock:
+        _189_login_cooldown.pop(slot_idx, None)
+    try:
+        if 'family_client' in globals(): family_client.rsa_keys.clear()
+    except: pass
+    try:
+        if 'personal_client' in globals(): personal_client.rsa_keys.clear()
+    except: pass
+
+def refresh_account_logic(slot_idx, cfg, force_relogin=False):
     if slot_idx < len(cfg.get('accounts', [])):
         acc = cfg['accounts'][slot_idx]
         user, pwd = acc.get('username'), acc.get('password')
+        old_sk = (acc.get('session_key') or '').strip()
+        saved_cookie = (acc.get('cookie') or '').strip()
 
-        if slot_idx == 3 and not pwd:
-            logger.info("[自愈启动] 卡槽 4 尝试从外部读取...")
-            sk, cookie = get_auto189_credentials()
-            if sk and cookie:
+        # 1. 优先尝试外部 cookies_X.json（卡槽 4 兼容原 cookies.json）
+        ext_candidates = [os.path.join(DB_DIR, f"cookies_{slot_idx+1}.json")]
+        if slot_idx == 3:
+            ext_candidates.append(os.path.join(DB_DIR, "cookies.json"))
+        ext_file = next((p for p in ext_candidates if os.path.exists(p)), None)
+        if ext_file and not pwd:
+            logger.info(f"[自愈启动] 卡槽 {slot_idx+1} 尝试从外部 Cookie 文件读取...")
+            if force_relogin:
+                cookie_cache.pop(ext_file, None)
+            sk, cookie = get_auto189_credentials(slot_idx)
+            if sk and cookie and not (force_relogin and old_sk and sk == old_sk):
                 acc['session_key'] = sk
                 acc['cookie'] = cookie
                 save_config(cfg)
-                logger.info("[自愈成功] 卡槽 4 满血复活！")
-                send_push("✅ 大号自愈成功", "卡槽 4 成功从外部读取到最新 Cookie 凭证！")
+                _clear_slot_cooldown_and_rsa(slot_idx)
+                logger.info(f"[自愈成功] 卡槽 {slot_idx+1} 满血复活！")
+                send_push("✅ 外部凭证自愈成功", f"卡槽 {slot_idx+1} 成功从外部读取到最新 Cookie 凭证！")
                 return sk, cookie
             else:
-                logger.error("[自愈失败] 卡槽 4 提取失败！")
-                send_push("❌ 大号自愈失败", "卡槽 4 外部 Cookie 提取失败或已过期！")
+                if force_relogin and os.path.exists(ext_file):
+                    try: os.remove(ext_file)
+                    except: pass
+                    cookie_cache.pop(ext_file, None)
+                    logger.warning(f"🌐 [IP变更清理] 卡槽 {slot_idx+1} 外部 Cookie 绑定旧 IP，已自动粉碎等待外部脚本按新 IP 重建！")
+                else:
+                    logger.error(f"[自愈失败] 卡槽 {slot_idx+1} 外部 Cookie 提取失败！")
+                send_push("❌ 外部凭证自愈失败", f"卡槽 {slot_idx+1} 外部 Cookie 提取失败或因宽带换 IP 失效，等待重建！")
                 return None, None
 
+        # 1.5 仅在非 IP 变更报错时，才尝试用已存长效 Cookie 免密换取新 SESSION_KEY；若返回与刚报错相同的旧 Key，必须继续走账号重登
+        if saved_cookie and not force_relogin:
+            logger.info(f"[自愈启动] 卡槽 {slot_idx+1} 优先尝试用已存长效 Cookie 免密刷新 SESSION_KEY...")
+            new_sk, new_cookie = validate_189_cookie_and_get_sk(saved_cookie, f"卡槽{slot_idx+1}Cookie续期")
+            if new_sk and new_cookie:
+                if not old_sk or new_sk != old_sk:
+                    acc['session_key'] = new_sk
+                    acc['cookie'] = new_cookie
+                    save_config(cfg)
+                    _clear_slot_cooldown_and_rsa(slot_idx)
+                    logger.info(f"✅ [自愈成功] 卡槽 {slot_idx+1} 通过长效 Cookie 免密换取新 SESSION_KEY (尾号 {new_sk[-4:]})！")
+                    return new_sk, new_cookie
+                else:
+                    logger.warning(f"⚠️ [续期无效] 卡槽 {slot_idx+1} 长效 Cookie 仍返回已报错的旧 SESSION_KEY (尾号 {new_sk[-4:]})，跳过原地续期，改走账号密码重登...")
+            else:
+                logger.warning(f"⚠️ [Cookie失效] 卡槽 {slot_idx+1} 已存长效 Cookie 确实已过期，准备回退账号密码重登...")
+        elif force_relogin:
+            logger.warning(f"🌐 [IP变更重登] 卡槽 {slot_idx+1} 检测到宽带换 IP（check ip error），跳过旧 Cookie 续期，直接执行账号密码重登...")
+
+        # 2. 若长效 Cookie 也失效且配置了账号密码，先检查风控冷却锁，防止高频重登把号锁死
         if user and pwd:
+            now_ts = time.time()
+            with _189_cooldown_lock:
+                cd_info = _189_login_cooldown.get(slot_idx)
+                if cd_info and now_ts < cd_info['until']:
+                    rem_min = max(1, int((cd_info['until'] - now_ts) // 60))
+                    if now_ts - cd_info.get('last_log', 0) > 120:
+                        cd_info['last_log'] = now_ts
+                        logger.warning(f"🧊 [风控冷却] 卡槽 {slot_idx+1} 因「{cd_info['reason']}」冷却中（剩约 {rem_min} 分钟），已跳过密码重登！请去后台点击【📱扫码登录】或【🍪手动Cookie】立即恢复。")
+                    return None, None
+
             logger.info(f"[自愈启动] 卡槽 {slot_idx+1} 开始账号重登...")
             send_push("🔄 双轨自愈启动", f"检测到卡槽 {slot_idx+1} 凭证失效，正在执行自动重登...")
             try:
@@ -567,12 +709,22 @@ def refresh_account_logic(slot_idx, cfg):
                     acc['session_key'] = sk
                     acc['cookie'] = cookie
                     save_config(cfg)
+                    _clear_slot_cooldown_and_rsa(slot_idx)
                     logger.info(f"[自愈成功] 卡槽 {slot_idx+1} 满血复活！")
                     send_push("✅ 自愈成功", f"统一卡槽 {slot_idx+1} 账号重登成功，双轨满血复活！")
                     return sk, cookie
             except Exception as e:
-                logger.error(f"[自愈失败] 卡槽 {slot_idx+1}: {e}")
-                send_push("❌ 自愈失败", f"统一卡槽 {slot_idx+1} 自动重登失败: {e}")
+                err_msg = str(e)
+                logger.error(f"[自愈失败] 卡槽 {slot_idx+1}: {err_msg}")
+                is_risk_block = any(k in err_msg.lower() for k in ("验证码", "上限", "频繁", "锁定", "captcha", "limit"))
+                cool_sec = 3600 if is_risk_block else 300
+                with _189_cooldown_lock:
+                    _189_login_cooldown[slot_idx] = {'until': time.time() + cool_sec, 'reason': err_msg[:40], 'last_log': time.time()}
+                if is_risk_block:
+                    logger.warning(f"🛡️ [熔断保护] 卡槽 {slot_idx+1} 触发天翼风控（{err_msg}），已冻结密码重登 60 分钟！请前往后台点击【📱扫码登录】绕过验证。")
+                    send_push("🛡️ 触发天翼登录风控", f"卡槽 {slot_idx+1} 报错：{err_msg}<br>已自动熔断冷却 60 分钟防止封锁，请打开后台使用【📱扫码登录】或【🍪手动Cookie】恢复！")
+                else:
+                    send_push("❌ 自愈失败", f"统一卡槽 {slot_idx+1} 自动重登失败: {err_msg}")
     return None, None
 
 # ==========================================
@@ -659,6 +811,783 @@ def api_clear_139():
     threading.Thread(target=cloud139_native.empty_recycle_bin, daemon=True).start()
     return "✅ 139清空指令下发成功", 200
 
+@app_main.route('/api/checkin_139', methods=['POST'])
+def api_checkin_139():
+    threading.Thread(target=cloud139_native.checkin_all_slots, args=(True,), daemon=True).start()
+    return "✅ 139双号签到指令已下发", 200
+
+@app_main.route('/api/189_qr/start', methods=['POST'])
+def api_189_qr_start():
+    try:
+        data = request.json or {}
+        slot_idx = int(data.get('slot', 0))
+        if slot_idx < 0 or slot_idx > 3:
+            return jsonify({"code": 400, "msg": "无效卡槽编号"}), 400
+
+        sess = requests.Session()
+        sess.headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': 'application/json;charset=UTF-8'
+        }
+        rsp = sess.get('https://cloud.189.cn/api/portal/loginUrl.action?redirectURL=https://cloud.189.cn/web/redirect.html?returnURL=/main.action', timeout=15)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(rsp.url).query)
+        lt = query.get('lt', [''])[0]
+        req_id = query.get('reqId', [''])[0]
+        app_id = query.get('appId', ['cloud'])[0] or 'cloud'
+        if not lt or not req_id:
+            return jsonify({"code": 500, "msg": "获取天翼登录会话参数(lt/reqId)失败"}), 500
+
+        conf_headers = {
+            'Origin': 'https://open.e.189.cn',
+            'Referer': rsp.url or 'https://open.e.189.cn/',
+            'X-Requested-With': 'XMLHttpRequest',
+            'lt': lt,
+            'REQID': req_id
+        }
+        conf_res = sess.post('https://open.e.189.cn/api/logbox/oauth2/appConf.do', data={'version': '2.0', 'appKey': 'cloud'}, headers=conf_headers, timeout=15).json()
+        conf_data = conf_res.get('data') or {}
+        return_url = conf_data.get('returnUrl', '')
+        param_id = conf_data.get('paramId', '')
+        client_type = str(conf_data.get('clientType') or '1')
+        mail_suffix = conf_data.get('mailSuffix') or '@189.cn'
+        if not return_url or not param_id:
+            logger.warning(f"⚠️ [扫码登录] appConf.do 未返回完整参数: {conf_res}")
+            return jsonify({"code": 500, "msg": f"获取登录配置失败(returnUrl/paramId为空): {str(conf_res)[:100]}"}), 500
+
+        uuid_res = sess.post('https://open.e.189.cn/api/logbox/oauth2/getUUID.do', data={'appId': 'cloud'}, headers=conf_headers, timeout=15).json()
+        qr_uuid = uuid_res.get('uuid', '')
+        encry_uuid = uuid_res.get('encryuuid', '')
+        encode_uuid = uuid_res.get('encodeuuid', '') or urllib.parse.quote(qr_uuid, safe='')
+        if not qr_uuid or not encry_uuid:
+            return jsonify({"code": 500, "msg": f"获取二维码 UUID 失败: {uuid_res}"}), 500
+
+        # encodeuuid 已是官方 URL 编码后的值，绝不能再 quote 二次编码，否则 App 扫码无法识别为原生登录码
+        img_url = f"https://open.e.189.cn/api/logbox/oauth2/image.do?reqId={urllib.parse.quote(req_id, safe='')}&uuid={encode_uuid}"
+        img_resp = sess.get(img_url, headers={'Referer': rsp.url or 'https://open.e.189.cn/'}, timeout=15)
+        if img_resp.status_code != 200 or not img_resp.content:
+            return jsonify({"code": 500, "msg": f"拉取二维码图片失败 (HTTP {img_resp.status_code})"}), 500
+
+        img_b64 = "data:image/png;base64," + base64.b64encode(img_resp.content).decode('utf-8')
+        qr_token = str(uuid.uuid4())
+        now_ts = time.time()
+        with _189_qr_lock:
+            for k in list(_189_qr_sessions.keys()):
+                if now_ts - _189_qr_sessions[k]['created'] > 300:
+                    del _189_qr_sessions[k]
+            _189_qr_sessions[qr_token] = {
+                'slot': slot_idx,
+                'session': sess,
+                'referer': rsp.url or 'https://open.e.189.cn/',
+                'lt': lt,
+                'req_id': req_id,
+                'app_id': app_id,
+                'client_type': client_type,
+                'mail_suffix': mail_suffix,
+                'return_url': return_url,
+                'param_id': param_id,
+                'uuid': qr_uuid,
+                'encryuuid': encry_uuid,
+                'created': now_ts
+            }
+        logger.info(f"[扫码登录] 已为卡槽 {slot_idx+1} 生成天翼云盘登录二维码 (clientType={client_type})，等待手机扫描...")
+        return jsonify({"code": 200, "token": qr_token, "qr_img": img_b64}), 200
+    except Exception as e:
+        logger.error(f"[扫码登录] 生成二维码异常: {e}")
+        return jsonify({"code": 500, "msg": str(e)}), 500
+
+@app_main.route('/api/189_qr/poll', methods=['POST'])
+def api_189_qr_poll():
+    try:
+        data = request.json or {}
+        qr_token = str(data.get('token', '')).strip()
+        with _189_qr_lock:
+            st = _189_qr_sessions.get(qr_token)
+        if not st:
+            return jsonify({"code": 404, "status": "expired", "msg": "二维码会话已过期，请重新获取"}), 200
+
+        sess = st['session']
+        slot_idx = st['slot']
+        poll_headers = {
+            'Origin': 'https://open.e.189.cn',
+            'Referer': st.get('referer', 'https://open.e.189.cn/'),
+            'X-Requested-With': 'XMLHttpRequest',
+            'lt': st['lt'],
+            'REQID': st['req_id']
+        }
+        now_ms = str(int(time.time() * 1000))
+        poll_data = {
+            'appId': 'cloud',
+            'encryuuid': st['encryuuid'],
+            'date': time.strftime('%Y-%m-%d%H:%M:%S') + now_ms[-2:],
+            'uuid': st['uuid'],
+            'returnUrl': st['return_url'],
+            'clientType': st.get('client_type', '1'),
+            'timeStamp': now_ms,
+            'cb_SaveName': '0',
+            'isOauth2': 'true',
+            'state': '',
+            'paramId': st['param_id']
+        }
+        res = sess.post('https://open.e.189.cn/api/logbox/oauth2/qrcodeLoginState.do', data=poll_data, headers=poll_headers, timeout=15).json()
+        raw_status = res.get('status')
+        try:
+            status_code = int(raw_status) if raw_status is not None else None
+        except Exception:
+            status_code = raw_status
+
+        if status_code == -106:
+            return jsonify({"code": 200, "status": "waiting", "msg": "请打开手机天翼云盘 App 扫描二维码..."}), 200
+        elif status_code == -11002:
+            return jsonify({"code": 200, "status": "scanned", "msg": "📱 已扫码，请在手机上点击【确认登录】..."}), 200
+        elif status_code == 0 and res.get('redirectUrl'):
+            sess.get(res['redirectUrl'], timeout=15)
+            sk = get_session_key_via_api(sess, f"卡槽{slot_idx+1}扫码")
+            if not sk:
+                return jsonify({"code": 500, "status": "error", "msg": "扫码完成但未提取到 sessionKey，请重试"}), 200
+            cookie_map = {}
+            for c in sess.cookies:
+                if 'cloud.189.cn' in (c.domain or '') or c.name not in cookie_map:
+                    cookie_map[c.name] = c.value
+            cookie_str = "; ".join([f"{k}={v}" for k, v in cookie_map.items()])
+
+            cfg = read_config()
+            while len(cfg.get('accounts', [])) < 4:
+                cfg.setdefault('accounts', []).append({})
+            cfg['accounts'][slot_idx]['session_key'] = sk
+            cfg['accounts'][slot_idx]['cookie'] = cookie_str
+            save_config(cfg)
+            _clear_slot_cooldown_and_rsa(slot_idx)
+            with _189_qr_lock:
+                _189_qr_sessions.pop(qr_token, None)
+
+            logger.info(f"✅ [扫码登录] 卡槽 {slot_idx+1} 扫码授权成功！(尾号 {sk[-4:]})，风控冷却已解除！")
+            return jsonify({"code": 200, "status": "success", "msg": f"卡槽 {slot_idx+1} 登录成功 (尾号 {sk[-4:]})！"}), 200
+        else:
+            logger.warning(f"⚠️ [扫码登录] 状态轮询异常返回: {res} | 检查参数: returnUrl={bool(st.get('return_url'))}, paramId={bool(st.get('param_id'))}, uuid={bool(st.get('uuid'))}, encryuuid={bool(st.get('encryuuid'))}, clientType={st.get('client_type')}")
+            with _189_qr_lock:
+                _189_qr_sessions.pop(qr_token, None)
+            detail = res.get('msg') or str(res)[:100]
+            return jsonify({"code": 200, "status": "expired", "msg": f"二维码已失效或异常 (status={status_code} | {detail})，请重新获取"}), 200
+    except Exception as e:
+        return jsonify({"code": 500, "status": "error", "msg": str(e)}), 200
+
+@app_main.route('/api/189_cookie', methods=['POST'])
+def api_189_import_cookie():
+    try:
+        data = request.json or {}
+        slot_idx = int(data.get('slot', 0))
+        raw_cookie = str(data.get('cookie', '')).strip()
+        if slot_idx < 0 or slot_idx > 3:
+            return jsonify({"code": 400, "msg": "无效卡槽编号"}), 400
+        if not raw_cookie:
+            return jsonify({"code": 400, "msg": "Cookie 不能为空"}), 400
+
+        sk, cookie_str = validate_189_cookie_and_get_sk(raw_cookie, f"卡槽{slot_idx+1}手动Cookie")
+        if not sk:
+            return jsonify({"code": 400, "msg": "Cookie 无效或已过期，无法从天翼云提取 sessionKey"}), 400
+
+        cfg = read_config()
+        while len(cfg.get('accounts', [])) < 4:
+            cfg.setdefault('accounts', []).append({})
+        cfg['accounts'][slot_idx]['session_key'] = sk
+        cfg['accounts'][slot_idx]['cookie'] = cookie_str
+        save_config(cfg)
+        _clear_slot_cooldown_and_rsa(slot_idx)
+        logger.info(f"✅ [手动Cookie] 卡槽 {slot_idx+1} 导入成功！(尾号 {sk[-4:]})，风控冷却已解除！")
+        return jsonify({"code": 200, "msg": f"卡槽 {slot_idx+1} 凭证已生效 (尾号 {sk[-4:]})！"}), 200
+    except Exception as e:
+        return jsonify({"code": 500, "msg": str(e)}), 500
+
+def _probe_189_single(f_md5, s_md5, f_size, f_name, verbose_log=True):
+    """核心无痕探测：仅查 checkTransSecond，不落盘、不占空间、不耗视频流量。返回 (ok, exists, slot, channel, err_msg)"""
+    cfg = read_config()
+    last_err = "无可用天翼卡槽"
+    for c_type in ('family', 'personal'):
+        for i, acc in enumerate(cfg.get('accounts', [])):
+            fam_id, fam_fd = (acc.get('family_id') or '').strip(), (acc.get('family_folder_id') or '').strip()
+            per_fd = (acc.get('personal_folder_id') or '').strip()
+            if c_type == 'family' and not (fam_id and fam_fd):
+                continue
+            if c_type == 'personal' and not per_fd:
+                continue
+
+            sk = (acc.get('session_key') or '').strip()
+            cookie = (acc.get('cookie') or '').strip()
+            if not sk or (c_type == 'personal' and not cookie):
+                sk, cookie = refresh_account_logic(i, cfg)
+                if not sk:
+                    continue
+
+            for retry in range(2):
+                try:
+                    if c_type == 'family':
+                        exists = family_client.check_exists(fam_id, fam_fd, f_md5, f_size, s_md5, f_name, sk)
+                    else:
+                        exists = personal_client.check_exists_personal(per_fd, f_md5, f_size, s_md5, f_name, sk, cookie)
+                    if verbose_log:
+                        logger.info(f"[189无痕探测] 卡槽{i+1}({'家庭' if c_type=='family' else '个人'}) 探测 `{f_name}` -> {'✅ 全网已有(免传)' if exists else '❌ 全网无货(需硬传)'}")
+                    return True, bool(exists), i + 1, c_type, ""
+                except Exception as e:
+                    last_err = str(e)
+                    if retry == 0 and is_189_auth_error(last_err):
+                        logger.warning(f"⚠️ [189无痕探测] 卡槽{i+1}({'家庭' if c_type=='family' else '个人'}) 触发凭证刷新，原报错: {last_err}")
+                        sk, cookie = refresh_account_logic(i, cfg, force_relogin=is_189_ip_mismatch_error(last_err))
+                        if sk:
+                            continue
+                    break
+    return False, False, 0, "", last_err
+
+def _health_check_189_single(f_md5, s_md5, f_size, f_name):
+    """
+    零流量深度防黑名单体检：
+    initMultiUpload -> checkTransSecond -> commitMultiUploadFile -> 立即删除临时 fileId。
+    - 全程仅 JSON 接口交互，0 视频下载流量；
+    - 精准捕获天翼版权黑名单 (black list / security check) 与全网无货/掉种；
+    返回: (status, msg, cleanup_target_tuple_or_None)
+      status: 'ok' | 'blacklist' | 'dead' | 'error'
+    """
+    cfg = read_config()
+    last_err = "无可用天翼卡槽"
+    ext = os.path.splitext(str(f_name or ""))[1]
+    if not ext or len(ext) > 6:
+        ext = ".mkv"
+    tmp_name = f"__chk189_{f_md5[:10]}_{int(time.time() * 1000) % 100000}{ext}"
+
+    for c_type in ('family', 'personal'):
+        for i, acc in enumerate(cfg.get('accounts', [])):
+            fam_id, fam_fd = (acc.get('family_id') or '').strip(), (acc.get('family_folder_id') or '').strip()
+            per_fd = (acc.get('personal_folder_id') or '').strip()
+            if c_type == 'family' and not (fam_id and fam_fd):
+                continue
+            if c_type == 'personal' and not per_fd:
+                continue
+
+            sk = (acc.get('session_key') or '').strip()
+            cookie = (acc.get('cookie') or '').strip()
+            if not sk or (c_type == 'personal' and not cookie):
+                sk, cookie = refresh_account_logic(i, cfg)
+                if not sk:
+                    continue
+
+            ch_label = f"卡槽{i+1}({'家庭' if c_type == 'family' else '个人'})"
+            for retry in range(2):
+                try:
+                    if c_type == 'family':
+                        fid = family_client.rapid_upload(fam_id, fam_fd, f_md5, f_size, s_md5, tmp_name, sk)
+                        if fid:
+                            family_client.delete_item(fam_id, fid, sk)
+                            return "ok", f"{ch_label} 秒传落盘通过(无黑名单)", ("family", i, fam_id, sk, "")
+                    else:
+                        fid = personal_client.rapid_upload_personal(per_fd, f_md5, f_size, s_md5, tmp_name, sk, cookie, skip_existing_check=True)
+                        if fid:
+                            personal_client.delete_item(fid, cookie)
+                            return "ok", f"{ch_label} 秒传落盘通过(无黑名单)", ("personal", i, "", sk, cookie)
+                except Exception as e:
+                    err_str = str(e)
+                    low = err_str.lower()
+                    # 1. 精准命中天翼版权黑名单 / 安全拦截（commit 阶段触发）
+                    if any(k in low for k in ("black list", "blacklist", "security check", "illegal", "sensitive", "违规", "版权", "封禁")):
+                        return "blacklist", f"{ch_label} 版权黑名单拦截 ({err_str[:80]})", None
+                    # 2. 全网秒传池已彻底无货 / 掉种
+                    if "云端无此文件" in err_str or "filedataexists" in low or "nosuchfile" in low:
+                        return "dead", f"{ch_label} 全网秒传池已无此文件(已掉种)", None
+                    # 3. 鉴权失效自动刷新重试一次
+                    if retry == 0 and is_189_auth_error(err_str):
+                        logger.warning(f"⚠️ [189黑名单体检] {ch_label} 触发凭证刷新: {err_str}")
+                        sk, cookie = refresh_account_logic(i, cfg, force_relogin=is_189_ip_mismatch_error(err_str))
+                        if sk:
+                            continue
+                    # 4. 其他卡槽级异常（如单号限额/临时抖动）顺延切下一个卡槽
+                    last_err = f"{ch_label}: {err_str}"
+                    break
+    return "error", f"所有卡槽检测异常 ({last_err[:100]})", None
+
+def _async_empty_recycle_once(recycle_target):
+    if not recycle_target:
+        return
+    def _worker():
+        try:
+            time.sleep(1.5)
+            c_type, _, fam_id, sk, ck = recycle_target
+            if c_type == 'family':
+                family_client.empty_family_recycle(fam_id, sk)
+            else:
+                personal_client.empty_personal_recycle(sk, ck)
+        except Exception:
+            pass
+    threading.Thread(target=_worker, daemon=True).start()
+
+@app_main.route('/api/probe_189', methods=['POST'])
+def api_probe_189():
+    """零流量防黑名单探测：完整执行 init + checkTransSecond + commit 验黑名单，命中后即删临时文件并异步清回收站"""
+    try:
+        data = request.json or {}
+        f_md5 = str(data.get('md5', '')).strip().upper()
+        s_md5 = str(data.get('sliceMd5', '')).strip().upper()
+        f_size = data.get('size')
+        f_name = str(data.get('name', 'probe.mkv')).strip() or 'probe.mkv'
+
+        if not f_md5 or not s_md5 or not f_size:
+            return jsonify({"code": 400, "exists": False, "blacklisted": False, "msg": "缺少 md5 / sliceMd5 / size 参数"}), 400
+
+        status, msg, recycle_target = _health_check_189_single(f_md5, s_md5, f_size, f_name)
+        if status == "ok":
+            _async_empty_recycle_once(recycle_target)
+            logger.info(f"[189无痕探测] ✅ 探测 `{f_name}` -> 全网已有且无黑名单 ({msg})")
+            return jsonify({"code": 200, "exists": True, "blacklisted": False, "status": "ok", "msg": msg}), 200
+        elif status == "blacklist":
+            logger.warning(f"[189无痕探测] 🚫 探测 `{f_name}` -> 命中版权黑名单，通知上传机自动洗码 ({msg})")
+            return jsonify({"code": 200, "exists": False, "blacklisted": True, "status": "blacklist", "msg": msg}), 200
+        elif status == "dead":
+            logger.info(f"[189无痕探测] ❌ 探测 `{f_name}` -> 全网无货(需硬传)")
+            return jsonify({"code": 200, "exists": False, "blacklisted": False, "status": "dead", "msg": msg}), 200
+        return jsonify({"code": 500, "exists": False, "blacklisted": False, "status": "error", "msg": msg}), 500
+    except Exception as e:
+        return jsonify({"code": 500, "exists": False, "blacklisted": False, "status": "error", "msg": str(e)}), 500
+
+# ==========================================
+# 🔍 189 剧集 / 电影 CAS 有效性无痕体检 & 跨目录 MD5 核验联动删除
+# ==========================================
+health189_lock = threading.Lock()
+health189_state = {
+    "running": False,
+    "stop_flag": False,
+    "source": "strm",
+    "rel_dir": "",
+    "total": 0,
+    "checked": 0,
+    "ok_count": 0,
+    "dead_count": 0,
+    "blacklist_count": 0,
+    "error_count": 0,
+    "skipped_count": 0,
+    "current_file": "",
+    "items": []
+}
+
+def _natural_sort_key(s):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', str(s))]
+
+def _get_health189_root(cfg, source):
+    if source == 'cas':
+        return (cfg.get('local_cas_source_dir') or '').strip()
+    return (cfg.get('local_strm_dir') or '').strip()
+
+def _is_path_within(path, root):
+    if not path or not root:
+        return False
+    try:
+        rp = os.path.realpath(path)
+        rr = os.path.realpath(root)
+        return rp == rr or rp.startswith(rr + os.sep)
+    except Exception:
+        return False
+
+def _extract_189_cas_from_file(abs_path):
+    """从本地 .strm 或 .cas 文件中提取 189 特征码信息"""
+    try:
+        with open(abs_path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read().strip()
+    except Exception as e:
+        return None, f"读取文件失败: {e}"
+
+    if not content:
+        return None, "文件内容为空"
+
+    if abs_path.lower().endswith('.strm'):
+        parsed = urllib.parse.urlparse(content)
+        qs = urllib.parse.parse_qs(parsed.query)
+        cas_list = qs.get('cas')
+        if not cas_list or not cas_list[0].strip():
+            return None, "非 189 CAS 播放链接（无 cas 参数）"
+        cas_str = cas_list[0].strip()
+    else:
+        cas_str = content
+
+    j = parse_cas_content(cas_str)
+    if not j:
+        return None, "CAS 密文解析失败"
+
+    f_md5 = str(j.get('md5') or j.get('fileMd5') or j.get('fileMD5') or '').strip().upper()
+    s_md5 = str(j.get('slice_md5') or j.get('sliceMd5') or j.get('sliceMD5') or '').strip().upper()
+    f_size = j.get('size') or j.get('fileSize')
+    f_name = str(j.get('name') or j.get('fileName') or os.path.basename(abs_path)).strip()
+
+    if not f_md5 or not s_md5 or not f_size:
+        return None, "缺少 md5 / sliceMd5 / size 字段"
+    return {"md5": f_md5, "sliceMd5": s_md5, "size": f_size, "name": f_name}, ""
+
+def _base_video_name_from_media_file(filename):
+    """去掉 .strm / -189B.strm / .cas 后缀，还原原始视频文件名"""
+    fn = os.path.basename(filename)
+    low = fn.lower()
+    if low.endswith('.strm'):
+        fn = fn[:-5]
+        if fn.lower().endswith('-189b'):
+            fn = fn[:-5]
+    elif low.endswith('.cas'):
+        fn = fn[:-4]
+    return fn
+
+def _health189_worker(source, rel_dir, target_dir):
+    ext = '.cas' if source == 'cas' else '.strm'
+    all_files = []
+    for root, dirs, files in os.walk(target_dir):
+        dirs.sort(key=_natural_sort_key)
+        for fn in sorted(files, key=_natural_sort_key):
+            if fn.lower().endswith(ext):
+                all_files.append(os.path.join(root, fn))
+
+    with health189_lock:
+        health189_state["total"] = len(all_files)
+        health189_state["checked"] = 0
+        health189_state["ok_count"] = 0
+        health189_state["dead_count"] = 0
+        health189_state["blacklist_count"] = 0
+        health189_state["error_count"] = 0
+        health189_state["skipped_count"] = 0
+        health189_state["items"] = []
+
+    logger.info(f"[189无痕体检] 🔍 启动防黑名单体检: `{rel_dir}` (来源: {source.upper()} | 共 {len(all_files)} 个文件)")
+    touched_recycles = {}  # {(c_type, slot_idx): (fam_id, sk, cookie)}
+
+    try:
+        for idx, abs_path in enumerate(all_files):
+            with health189_lock:
+                if health189_state["stop_flag"]:
+                    logger.info(f"[189无痕体检] ⏹️ 收到停止指令，已中止体检 ({idx}/{len(all_files)})")
+                    break
+                health189_state["current_file"] = os.path.basename(abs_path)
+
+            rel_file = os.path.relpath(abs_path, target_dir).replace('\\', '/')
+            meta, parse_err = _extract_189_cas_from_file(abs_path)
+            if not meta:
+                item = {
+                    "file": os.path.basename(abs_path),
+                    "rel_path": rel_file,
+                    "abs_path": abs_path,
+                    "md5": "",
+                    "size": 0,
+                    "status": "skipped",
+                    "msg": parse_err,
+                    "deleted": False
+                }
+                with health189_lock:
+                    health189_state["checked"] += 1
+                    health189_state["skipped_count"] += 1
+                    health189_state["items"].append(item)
+                continue
+
+            status, msg, recycle_target = _health_check_189_single(
+                meta["md5"], meta["sliceMd5"], meta["size"], meta["name"]
+            )
+            if recycle_target:
+                c_type, s_idx, fam_id, sk, ck = recycle_target
+                touched_recycles[(c_type, s_idx)] = (fam_id, sk, ck)
+
+            item = {
+                "file": os.path.basename(abs_path),
+                "rel_path": rel_file,
+                "abs_path": abs_path,
+                "md5": meta["md5"],
+                "size": meta["size"],
+                "size_str": format_size(meta["size"]),
+                "status": status,
+                "msg": msg,
+                "deleted": False
+            }
+            with health189_lock:
+                health189_state["checked"] += 1
+                if status == "ok":
+                    health189_state["ok_count"] += 1
+                elif status == "blacklist":
+                    health189_state["blacklist_count"] += 1
+                    health189_state["dead_count"] += 1
+                elif status == "dead":
+                    health189_state["dead_count"] += 1
+                else:
+                    health189_state["error_count"] += 1
+                health189_state["items"].append(item)
+
+            if status == "blacklist":
+                logger.warning(f"[189无痕体检] 🚫 发现黑名单拦截: `{rel_file}` (MD5: {meta['md5'][:8]})")
+            elif status == "dead":
+                logger.warning(f"[189无痕体检] ❌ 发现失效掉种: `{rel_file}` (MD5: {meta['md5'][:8]})")
+
+            # 防风控限速：每集间隔 0.8 秒
+            for _ in range(8):
+                with health189_lock:
+                    if health189_state["stop_flag"]:
+                        break
+                time.sleep(0.1)
+    finally:
+        # 体检完毕统一清空本次触碰过的卡槽回收站，确保零残留
+        if touched_recycles:
+            time.sleep(1.5)
+            for (c_type, s_idx), (fam_id, sk, ck) in touched_recycles.items():
+                try:
+                    if c_type == 'family':
+                        family_client.empty_family_recycle(fam_id, sk)
+                    else:
+                        personal_client.empty_personal_recycle(sk, ck)
+                except Exception:
+                    pass
+            logger.info(f"[189无痕体检] ♻️ 已自动清空本次体检涉及的 {len(touched_recycles)} 个卡槽回收站，零空间残留。")
+
+        with health189_lock:
+            health189_state["running"] = False
+            health189_state["current_file"] = ""
+            st = dict(health189_state)
+        logger.info(
+            f"[189无痕体检] ✅ 体检完成 `{rel_dir}` -> 共 {st['checked']}/{st['total']} | "
+            f"存活: {st['ok_count']} | 失效/黑名单: {st['dead_count']} (黑名单: {st.get('blacklist_count', 0)}) | 异常: {st['error_count']}"
+        )
+
+@app_main.route('/api/health189/search', methods=['GET'])
+def api_health189_search():
+    source = request.args.get('source', 'strm').strip().lower()
+    if source not in ('strm', 'cas'):
+        source = 'strm'
+    q = request.args.get('q', '').strip().lower()
+    cfg = read_config()
+    root_dir = _get_health189_root(cfg, source)
+    if not root_dir or not os.path.isdir(root_dir):
+        return jsonify({"code": 400, "msg": f"配置的目录不存在: {root_dir}"}), 400
+
+    ext = '.cas' if source == 'cas' else '.strm'
+    dir_counts = {}
+    # 一次遍历统计每个目录（含子目录）下的目标文件总数
+    for cur_root, dirs, files in os.walk(root_dir):
+        direct_cnt = sum(1 for fn in files if fn.lower().endswith(ext))
+        rel = os.path.relpath(cur_root, root_dir).replace('\\', '/')
+        if rel == '.':
+            continue
+        if direct_cnt > 0:
+            parts = rel.split('/')
+            for d_idx in range(1, len(parts) + 1):
+                anc = '/'.join(parts[:d_idx])
+                dir_counts[anc] = dir_counts.get(anc, 0) + direct_cnt
+
+    matched = []
+    for rel_dir, cnt in dir_counts.items():
+        if q:
+            if q in rel_dir.lower():
+                matched.append({"rel_dir": rel_dir, "count": cnt})
+        else:
+            # 无关键词时默认列出层级 2~3 的剧集/电影目录，避免把整个顶层大类刷屏
+            depth = rel_dir.count('/') + 1
+            if 2 <= depth <= 3:
+                matched.append({"rel_dir": rel_dir, "count": cnt})
+
+    matched.sort(key=lambda x: (x["rel_dir"].count('/'), _natural_sort_key(x["rel_dir"])))
+    return jsonify({"code": 200, "root": root_dir, "data": matched[:80]}), 200
+
+@app_main.route('/api/health189/start', methods=['POST'])
+def api_health189_start():
+    data = request.json or {}
+    source = str(data.get('source', 'strm')).strip().lower()
+    if source not in ('strm', 'cas'):
+        source = 'strm'
+    rel_dir = str(data.get('rel_dir', '')).strip().lstrip('/\\')
+    if not rel_dir:
+        return jsonify({"code": 400, "msg": "请先选择要体检的剧集/电影目录"}), 400
+
+    cfg = read_config()
+    root_dir = _get_health189_root(cfg, source)
+    target_dir = os.path.join(root_dir, rel_dir)
+    if not _is_path_within(target_dir, root_dir) or not os.path.isdir(target_dir):
+        return jsonify({"code": 400, "msg": "目录无效或不存在"}), 400
+
+    with health189_lock:
+        if health189_state["running"]:
+            return jsonify({"code": 409, "msg": "当前已有体检任务正在运行，请先等待完成或点击停止"}), 409
+        health189_state.update({
+            "running": True,
+            "stop_flag": False,
+            "source": source,
+            "rel_dir": rel_dir,
+            "total": 0,
+            "checked": 0,
+            "ok_count": 0,
+            "dead_count": 0,
+            "blacklist_count": 0,
+            "error_count": 0,
+            "skipped_count": 0,
+            "current_file": "正在扫描目录...",
+            "items": []
+        })
+
+    threading.Thread(target=_health189_worker, args=(source, rel_dir, target_dir), daemon=True).start()
+    return jsonify({"code": 200, "msg": "体检已启动"}), 200
+
+@app_main.route('/api/health189/stop', methods=['POST'])
+def api_health189_stop():
+    with health189_lock:
+        health189_state["stop_flag"] = True
+    return jsonify({"code": 200, "msg": "已下发停止指令"}), 200
+
+@app_main.route('/api/health189/status', methods=['GET'])
+def api_health189_status():
+    with health189_lock:
+        snapshot = {k: v for k, v in health189_state.items() if k != "stop_flag"}
+        snapshot["items"] = list(health189_state["items"])
+    return jsonify({"code": 200, "data": snapshot}), 200
+
+@app_main.route('/api/health189/delete', methods=['POST'])
+def api_health189_delete():
+    """跨目录联动删除失效的本地 .strm（含模式A/B）与同 MD5 的本地 .cas，严格校验 MD5 防误删新洗码文件"""
+    data = request.json or {}
+    req_items = data.get("items") or []
+    if not req_items:
+        return jsonify({"code": 400, "msg": "未指定要删除的条目"}), 400
+
+    cfg = read_config()
+    dir_strm_a = (cfg.get('local_strm_dir') or '').strip()
+    dir_strm_b = (cfg.get('local_strm_dir_native') or '').strip()
+    dir_cas = (cfg.get('local_cas_source_dir') or '').strip()
+    allowed_roots = [d for d in (dir_strm_a, dir_strm_b, dir_cas) if d and os.path.isdir(d)]
+
+    # 预先建立待查文件名集合，一次遍历定位跨目录同名文件（兼容日期归档等不同目录架构）
+    targets_by_base = {}  # {base_video_name: set(md5s)}
+    valid_targets = []
+    for it in req_items:
+        abs_p = str(it.get("abs_path") or "").strip()
+        md5_val = str(it.get("md5") or "").strip().upper()
+        if not abs_p or not md5_val:
+            continue
+        if not any(_is_path_within(abs_p, r) for r in allowed_roots):
+            continue
+        base_v = _base_video_name_from_media_file(abs_p)
+        if not base_v:
+            continue
+        valid_targets.append((abs_p, md5_val, base_v))
+        targets_by_base.setdefault(base_v, set()).add(md5_val)
+
+    if not valid_targets:
+        return jsonify({"code": 400, "msg": "没有可安全删除的有效目标"}), 400
+
+    del_strm_cnt = 0
+    del_cas_cnt = 0
+    skip_mismatch_cnt = 0
+    deleted_abs_set = set()
+    marked_source_paths = set()
+
+    def _verify_and_remove(fpath, expected_md5s, is_cas_file):
+        nonlocal del_strm_cnt, del_cas_cnt, skip_mismatch_cnt
+        rp = os.path.realpath(fpath)
+        if rp in deleted_abs_set or not os.path.isfile(fpath):
+            return False
+        meta, _ = _extract_189_cas_from_file(fpath)
+        if not meta or meta["md5"] not in expected_md5s:
+            skip_mismatch_cnt += 1
+            return False
+        try:
+            os.remove(fpath)
+            deleted_abs_set.add(rp)
+            if is_cas_file:
+                del_cas_cnt += 1
+            else:
+                del_strm_cnt += 1
+            return True
+        except Exception as e:
+            logger.warning(f"[189联动清理] 删除失败 `{fpath}`: {e}")
+            return False
+
+    # 1. 先核验并删除点击的源文件本身
+    for abs_p, md5_val, base_v in valid_targets:
+        is_c = abs_p.lower().endswith('.cas')
+        if _verify_and_remove(abs_p, {md5_val}, is_c):
+            marked_source_paths.add(os.path.realpath(abs_p))
+        elif not os.path.exists(abs_p):
+            marked_source_paths.add(os.path.realpath(abs_p))
+
+    # 2. 跨目录扫描 local_strm_dir、local_strm_dir_native、local_cas_source_dir 清理所有同文件名且同 MD5 的关联文件
+    want_strm_names = {}
+    want_cas_names = {}
+    for base_v, md5_set in targets_by_base.items():
+        want_strm_names[f"{base_v}.strm".lower()] = md5_set
+        want_strm_names[f"{base_v}-189b.strm".lower()] = md5_set
+        want_cas_names[f"{base_v}.cas".lower()] = md5_set
+
+    for scan_dir, is_cas_dir in ((dir_strm_a, False), (dir_strm_b, False), (dir_cas, True)):
+        if not scan_dir or not os.path.isdir(scan_dir):
+            continue
+        want_map = want_cas_names if is_cas_dir else want_strm_names
+        for cur_root, _, files in os.walk(scan_dir):
+            for fn in files:
+                md5_set = want_map.get(fn.lower())
+                if md5_set:
+                    _verify_and_remove(os.path.join(cur_root, fn), md5_set, is_cas_dir)
+
+    # 3. 更新当前体检状态中的已删标记
+    with health189_lock:
+        for it in health189_state["items"]:
+            if it.get("abs_path") and os.path.realpath(it["abs_path"]) in (deleted_abs_set | marked_source_paths):
+                it["deleted"] = True
+
+    summary = f"已联动清理 STRM {del_strm_cnt} 个、本地 CAS {del_cas_cnt} 个"
+    if skip_mismatch_cnt > 0:
+        summary += f"（自动跳过 {skip_mismatch_cnt} 个 MD5 不一致文件）"
+    logger.info(f"[189联动清理] 🗑️ {summary}")
+    return jsonify({
+        "code": 200,
+        "msg": summary,
+        "deleted_strm": del_strm_cnt,
+        "deleted_cas": del_cas_cnt,
+        "skipped_mismatch": skip_mismatch_cnt
+    }), 200
+
+@app_main.route('/api/internal/upload_config', methods=['GET'])
+def api_internal_upload_config():
+    """仅限局域网内部调用：向各上传节点统一分发上传模式开关与 189 卡槽凭证（不含明文账号密码）"""
+    if not _is_lan_admin_request():
+        return jsonify({"code": 403, "msg": "Forbidden: LAN only"}), 403
+    cfg = read_config()
+    slots = []
+    for i, acc in enumerate(cfg.get('accounts', [])):
+        slots.append({
+            "slot": i + 1,
+            "session_key": (acc.get('session_key') or '').strip(),
+            "cookie": (acc.get('cookie') or '').strip(),
+            "family_id": (acc.get('family_id') or '').strip(),
+            "family_folder_id": (acc.get('family_folder_id') or '').strip(),
+            "personal_folder_id": (acc.get('personal_folder_id') or '').strip(),
+            "cas_folder_id": (acc.get('cas_folder_id') or '').strip(),
+            "has_auth": bool((acc.get('username') and acc.get('password')) or acc.get('cookie') or i == 3 or os.path.exists(os.path.join(DB_DIR, f"cookies_{i+1}.json")))
+        })
+    try:
+        threads_189 = max(1, min(16, int(cfg.get('upload_189_threads', 4))))
+    except Exception:
+        threads_189 = 4
+    return jsonify({
+        "code": 200,
+        "upload_189_mode": str(cfg.get('upload_189_mode', 'native')).strip().lower() or 'native',
+        "upload_189_fallback_openlist": str(cfg.get('upload_189_fallback_openlist', 'true')).strip().lower() == 'true',
+        "upload_189_threads": threads_189,
+        "upload_139_mode": str(cfg.get('upload_139_mode', 'native')).strip().lower() or 'native',
+        "upload_139_fallback_openlist": str(cfg.get('upload_139_fallback_openlist', 'true')).strip().lower() == 'true',
+        "accounts": slots
+    }), 200
+
+@app_main.route('/api/internal/refresh_slot', methods=['POST'])
+def api_internal_refresh_slot():
+    """仅限局域网内部调用：由主服务器统一刷新指定 189 卡槽凭证，避免多机并发重登互踢"""
+    if not _is_lan_admin_request():
+        return jsonify({"code": 403, "msg": "Forbidden: LAN only"}), 403
+    try:
+        data = request.json or {}
+        slot_num = int(data.get('slot', 0))
+        force_relogin = bool(data.get('force_relogin', False))
+        if slot_num < 1 or slot_num > 4:
+            return jsonify({"code": 400, "msg": "无效卡槽编号"}), 400
+        cfg = read_config()
+        sk, cookie = refresh_account_logic(slot_num - 1, cfg, force_relogin=force_relogin)
+        if sk:
+            return jsonify({"code": 200, "slot": slot_num, "session_key": sk, "cookie": cookie or ""}), 200
+        return jsonify({"code": 500, "msg": f"卡槽 {slot_num} 凭证刷新失败或处于风控冷却中"}), 500
+    except Exception as e:
+        return jsonify({"code": 500, "msg": str(e)}), 500
+
 # ==========================================
 # 🖥️ ADMIN 界面与配置路由
 # ==========================================
@@ -675,16 +1604,18 @@ def update_global_config():
         fam_id = request.form.get(f'acc_fam_id_{i}', '').strip()
         fam_fd = request.form.get(f'acc_fam_fd_{i}', '').strip()
         per_fd = request.form.get(f'acc_per_fd_{i}', '').strip()
+        cas_fd = request.form.get(f'acc_cas_fd_{i}', '').strip()
         
         old_acc = old_cfg.get('accounts', [{},{},{},{}])[i] if i < len(old_cfg.get('accounts', [])) else {}
         sk, cookie = old_acc.get('session_key', ''), old_acc.get('cookie', '')
         
-        if user != old_acc.get('username', '') or pwd != old_acc.get('password', ''):
+        if (user and user != old_acc.get('username', '')) or (pwd and pwd != old_acc.get('password', '')):
             sk, cookie = "", ""
 
         accounts.append({
             "username": user, "password": pwd, "family_id": fam_id, 
             "family_folder_id": fam_fd, "personal_folder_id": per_fd,
+            "cas_folder_id": cas_fd,
             "session_key": sk, "cookie": cookie
         })
             
@@ -699,6 +1630,12 @@ def update_global_config():
     cfg['yun139_mail_cookie_2'] = request.form.get('yun139_mail_cookie_2', '').strip()
     cfg['yun139_temp_folder_id_2'] = request.form.get('yun139_temp_folder_id_2', '').strip()  # 👈 新增保存
     cfg['yun139_strategy'] = request.form.get('yun139_strategy', 'slot1')
+    cfg['upload_189_mode'] = request.form.get('upload_189_mode', 'native').strip() or 'native'
+    cfg['upload_189_fallback_openlist'] = request.form.get('upload_189_fallback_openlist', 'false')
+    try: cfg['upload_189_threads'] = max(1, min(16, int(request.form.get('upload_189_threads', 4))))
+    except: cfg['upload_189_threads'] = 4
+    cfg['upload_139_mode'] = request.form.get('upload_139_mode', 'native').strip() or 'native'
+    cfg['upload_139_fallback_openlist'] = request.form.get('upload_139_fallback_openlist', 'false')
     cfg['reg_enabled'] = request.form.get('reg_enabled', 'false')
     cfg['reg_template_user'] = request.form.get('reg_template_user', '').strip()
     cfg['reg_emby_url'] = request.form.get('reg_emby_url', '').strip()
@@ -708,12 +1645,14 @@ def update_global_config():
     except: cfg['reg_stream_limit'] = 2
 
     skip_keys = ['accounts', 'cloud_strategy', 'mode_a_channel', 'force_mode_b', 'tg_proxy',
+                 'upload_189_mode', 'upload_189_fallback_openlist', 'upload_189_threads',
+                 'upload_139_mode', 'upload_139_fallback_openlist',
                  'reg_enabled', 'reg_template_user', 'reg_emby_url', 'reg_max_users', 'reg_stream_limit']
     for k in cfg.keys():
         if k not in skip_keys and k in request.form:
             val = request.form.get(k, '').strip()
-            if k in ['delete_delay', 'shield_delay', 'delete_delay_139', 'yun139_link_expire']:
-                cfg[k] = int(val) if val else 600
+            if k in ['delete_delay', 'shield_delay', 'link_expire', 'delete_delay_139', 'yun139_link_expire']:
+                cfg[k] = int(val) if val else (120 if k == 'link_expire' else 600)
             else:
                 cfg[k] = val
             
@@ -736,7 +1675,7 @@ ADMIN_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>💖 追剧管家 V10 (真融合版)</title>
+    <title>💖 追剧管家 V10.1 (双端版)</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
         body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f4f6f9; margin: 0; padding: 20px; color: #333; }
@@ -777,7 +1716,7 @@ ADMIN_HTML = """
 <body>
     <div class="container">
         <div class="header">
-            <h2>💖 追剧管家 V10 <span style="font-size:12px; color:#2563eb;">统一滑点矩阵版</span></h2>
+            <h2>💖 追剧管家 V10.1 <span style="font-size:12px; color:#2563eb;">双端版</span></h2>
             <span class="badge">SYSTEM ONLINE</span>
         </div>
         {% if msg %}<div class="status-msg">{{ msg }}</div>{% endif %}
@@ -825,7 +1764,39 @@ ADMIN_HTML = """
                     <button type="button" onclick="syncLocalCas()" style="background:#8b5cf6; color:white; border:none; border-radius:6px; height:38px; cursor:pointer; font-weight:bold; transition: 0.2s;" onmouseover="this.style.background='#7c3aed'" onmouseout="this.style.background='#8b5cf6'">🗂️ 批量扫描本地 CAS</button>
                     <button type="button" onclick="clearAllCache()" style="background:#ef4444; color:white; border:none; border-radius:6px; height:38px; cursor:pointer; font-weight:bold; transition: 0.2s;">🗑️ 一键清空189家庭/个人回收站</button>
                     <button type="button" onclick="clear139Recycle()" style="background:#ea580c; color:white; border:none; border-radius:6px; height:38px; cursor:pointer; font-weight:bold; transition: 0.2s; margin-top:5px;">🟠 一键清空139回收站</button>
+                    <button type="button" onclick="checkin139()" style="background:#0d9488; color:white; border:none; border-radius:6px; height:38px; cursor:pointer; font-weight:bold; transition: 0.2s; margin-top:5px;">📅 立即执行 139 双号签到</button>
                 </div>
+            </div>
+        </div>
+        <div class="card">
+            <h3>🔍 189 剧集 / 电影 CAS 有效性无痕体检 <span style="font-size:12px; color:#64748b; font-weight:normal;">(零流量 · 秒传实测防黑名单 · 完事自动清回收站 · 支持跨目录联动删 STRM + CAS)</span></h3>
+            <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
+                <select id="h189Source" style="width:185px; margin-bottom:0;">
+                    <option value="strm">📂 本地 STRM 目录 (推荐/全量)</option>
+                    <option value="cas">📦 本地 CAS 源目录</option>
+                </select>
+                <input type="text" id="h189Query" placeholder="输入剧名或电影关键词（留空列出全部剧集目录）" style="flex:2; min-width:180px; margin-bottom:0;" onkeydown="if(event.key==='Enter'){event.preventDefault(); searchHealth189();}">
+                <button type="button" onclick="searchHealth189()" class="btn-blue" style="width:auto; padding:10px 16px;">🔎 搜索目录</button>
+            </div>
+            <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
+                <select id="h189DirSelect" style="flex:1; min-width:220px; margin-bottom:0;">
+                    <option value="">-- 请先点击「搜索目录」选择要体检的剧集或电影 --</option>
+                </select>
+                <button type="button" id="h189StartBtn" onclick="startHealth189()" class="btn-green" style="width:auto; padding:10px 16px;">⚡ 开始无痕体检</button>
+                <button type="button" id="h189StopBtn" onclick="stopHealth189()" style="width:auto; padding:10px 14px; background:#64748b; display:none;">⏹️ 停止</button>
+            </div>
+            <div id="h189ProgressBox" style="display:none; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:12px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+                    <div id="h189Summary" style="font-size:13px; font-weight:600; color:#1e293b;"></div>
+                    <div style="display:flex; gap:8px; align-items:center;">
+                        <label style="display:flex; align-items:center; gap:4px; margin:0; font-size:12px; cursor:pointer; font-weight:normal;">
+                            <input type="checkbox" id="h189ShowAll" onchange="renderHealth189Items()" style="width:14px; height:14px; margin:0;"> 显示全部集数
+                        </label>
+                        <button type="button" id="h189DelAllBtn" onclick="deleteAllDeadHealth189()" style="display:none; padding:5px 10px; font-size:12px; background:#ef4444;">🗑️ 一键联动删除全部失效项</button>
+                    </div>
+                </div>
+                <div id="h189Current" style="font-size:12px; color:#64748b; margin-bottom:8px;"></div>
+                <div id="h189List" style="font-size:12px; max-height:260px; overflow-y:auto; border-top:1px solid #e2e8f0; padding-top:6px;"></div>
             </div>
         </div>
         <div class="card">
@@ -860,6 +1831,41 @@ ADMIN_HTML = """
                         勾选此项，强行将所有189播放请求跃迁为原生直连 (模式B)！(关闭则遵循STRM参数)
                     </label>
                 </div>
+
+                <div style="margin-bottom: 20px; padding: 15px; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px;">
+                    <h4 style="color:#047857; margin-top:0; border-bottom:none;">🚀 多机上传引擎调度中心 (统一控制所有下载节点)</h4>
+                    <p style="font-size:12px; color:#065f46; margin-top:0; margin-bottom:12px;">各下载/上传节点会自动通过内网拉取此开关与卡槽凭证；每台机器的 189 账号主次顺序可在各自脚本顶部 SLOT_189_PRIORITY 独立指定。</p>
+                    <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px;">
+                        <div>
+                            <label>🔵 189 主盘上传方式</label>
+                            <select name="upload_189_mode" style="border-color:#6ee7b7; margin-bottom:8px;">
+                                <option value="native" {% if cfg.get('upload_189_mode', 'native') == 'native' %}selected{% endif %}>⚡ 原生直传 (默认：个人云优先，S3切家庭云，200G切下个个人云)</option>
+                                <option value="openlist" {% if cfg.get('upload_189_mode') == 'openlist' %}selected{% endif %}>📦 OpenList 5244 中转上传</option>
+                            </select>
+                            <div style="display:flex; gap:10px; align-items:center;">
+                                <label style="display:flex; align-items:center; font-size:12px; color:#065f46; cursor:pointer; margin-bottom:0; flex:1;">
+                                    <input type="checkbox" name="upload_189_fallback_openlist" value="true" {% if cfg.get('upload_189_fallback_openlist', 'true') | string | lower == 'true' %}checked{% endif %} style="width:16px; height:16px; margin-right:6px; margin-bottom:0;">
+                                    原生全部失败时回退 5244
+                                </label>
+                                <div style="display:flex; align-items:center; gap:5px;">
+                                    <span style="font-size:12px; color:#065f46; font-weight:600;">线程:</span>
+                                    <input type="number" name="upload_189_threads" value="{{ cfg.get('upload_189_threads', 4) }}" min="1" max="16" style="width:60px; padding:5px; margin-bottom:0;">
+                                </div>
+                            </div>
+                        </div>
+                        <div>
+                            <label>🟠 139 备盘上传方式</label>
+                            <select name="upload_139_mode" style="border-color:#6ee7b7; margin-bottom:8px;">
+                                <option value="native" {% if cfg.get('upload_139_mode', 'native') == 'native' %}selected{% endif %}>⚡ 139 原生多线程直传 (默认)</option>
+                                <option value="openlist" {% if cfg.get('upload_139_mode') == 'openlist' %}selected{% endif %}>📦 OpenList 5255 中转上传</option>
+                            </select>
+                            <label style="display:flex; align-items:center; font-size:12px; color:#065f46; cursor:pointer; margin-bottom:0;">
+                                <input type="checkbox" name="upload_139_fallback_openlist" value="true" {% if cfg.get('upload_139_fallback_openlist', 'true') | string | lower == 'true' %}checked{% endif %} style="width:16px; height:16px; margin-right:6px; margin-bottom:0;">
+                                139 原生失败时自动回退 5255
+                            </label>
+                        </div>
+                    </div>
+                </div>
                 
                 <div style="margin-bottom: 20px;">
                     <label>首发节点分配策略 (Hash推荐)</label>
@@ -880,16 +1886,29 @@ ADMIN_HTML = """
                         {% for i in range(4) %}
                         {% set acc = cfg.accounts[i] if cfg.get('accounts') and i < cfg.accounts|length else {} %}
                         <div class="cloud-box">
-                            <div class="cloud-title">📌 核心装甲槽位 {{ i + 1 }} {% if i == 3 %}(支持外部Cookie免密注入大号){% endif %}</div>
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+                                <div class="cloud-title" style="margin-bottom:0;">📌 核心装甲槽位 {{ i + 1 }} {% if i == 3 %}(支持外部Cookie免密注入){% endif %}</div>
+                                <div style="display:flex; gap:6px;">
+                                    <button type="button" onclick="open189QrModal({{ i }})" style="padding:4px 10px; font-size:12px; background:#0ea5e9;">📱 扫码登录</button>
+                                    <button type="button" onclick="const b=document.getElementById('cookie_189_box_{{ i }}'); b.style.display=b.style.display==='none'?'block':'none';" style="padding:4px 10px; font-size:12px; background:#64748b;">🍪 手动Cookie</button>
+                                </div>
+                            </div>
+                            <div id="cookie_189_box_{{ i }}" style="display:none; background:#fff; border:1px dashed #93c5fd; border-radius:6px; padding:10px; margin-bottom:12px;">
+                                <textarea id="cookie_189_input_{{ i }}" rows="2" placeholder="粘贴浏览器抓取的 cloud.189.cn Cookie（含 COOKIE_LOGIN_USER）或 JSON，无需填密码" style="width:100%; padding:8px; border:1px solid #cbd5e1; border-radius:6px; box-sizing:border-box; font-size:12px; margin-bottom:8px; resize:vertical;"></textarea>
+                                <button type="button" onclick="import189Cookie({{ i }})" style="padding:6px 12px; font-size:12px; background:#10b981; width:100%;">✅ 立即验证并导入卡槽 {{ i + 1 }} 凭证</button>
+                            </div>
                             <div style="display:flex; gap:10px;">
-                                <input type="text" name="acc_user_{{ i }}" value="{{ acc.get('username', '') }}" placeholder="天翼云账号">
-                                <input type="password" name="acc_pwd_{{ i }}" value="{{ acc.get('password', '') }}" placeholder="天翼云密码{% if i == 3 %} (留空则读取 cookies.json){% endif %}">
+                                <input type="text" name="acc_user_{{ i }}" value="{{ acc.get('username', '') }}" placeholder="天翼云账号 (扫码/Cookie模式可留空)">
+                                <input type="password" name="acc_pwd_{{ i }}" value="{{ acc.get('password', '') }}" placeholder="天翼云密码 (扫码/Cookie模式建议留空)">
                             </div>
                             <div style="display:flex; gap:10px;">
                                 <input type="text" name="acc_fam_id_{{ i }}" value="{{ acc.get('family_id', '') }}" placeholder="家庭云 Family ID">
                                 <input type="text" name="acc_fam_fd_{{ i }}" value="{{ acc.get('family_folder_id', '') }}" placeholder="家庭云 目标目录 ID">
                             </div>
-                            <input type="text" name="acc_per_fd_{{ i }}" value="{{ acc.get('personal_folder_id', '') }}" placeholder="个人云 目标目录 ID (不需要则留空)" style="margin-bottom:0;">
+                            <div style="display:flex; gap:10px;">
+                                <input type="text" name="acc_per_fd_{{ i }}" value="{{ acc.get('personal_folder_id', '') }}" placeholder="个人云 播放/临时目录 ID" style="margin-bottom:0;">
+                                <input type="text" name="acc_cas_fd_{{ i }}" value="{{ acc.get('cas_folder_id', '') }}" placeholder="个人云 CAS 归档目录 ID (如 /189cas)" style="margin-bottom:0; border-color:#6ee7b7;">
+                            </div>
                             <input type="hidden" name="acc_sk_{{ i }}" value="{{ acc.get('session_key', '') }}">
                             <input type="hidden" name="acc_cookie_{{ i }}" value="{{ acc.get('cookie', '') }}">
                         </div>
@@ -984,7 +2003,7 @@ ADMIN_HTML = """
                                     <span onclick="const t = document.getElementById('cookie_textarea_1'); t.style.display = t.style.display === 'none' ? 'block' : 'none';" style="cursor: pointer; color: #10b981; font-size: 12px; font-weight: bold; padding: 3px 8px; background: #d1fae5; border: 1px solid #6ee7b7; border-radius: 4px; transition: 0.2s;">[ 展开 / 折叠 ]</span>
                                 </div>
                                 <span style="font-size:12px; color:#666; display:block; margin-bottom:5px;">登录 mail.10086.cn 后抓取 (包含 Os_SSo_Sid 和 RMKEY)</span>
-                                <textarea id="cookie_textarea_1" name="yun139_mail_cookie" rows="3" placeholder="主号 Cookie: key1=value1;" style="width:100%; padding:10px; border: 1px solid #10b981; border-radius:6px; margin-bottom:10px; box-sizing:border-box; resize: vertical; display: {{ 'none' if cfg.yun139_mail_cookie else 'block' }};">{{ cfg.yun139_mail_cookie }}</textarea>
+                                <textarea id="cookie_textarea_1" name="yun139_mail_cookie" rows="3" placeholder="主号 Cookie: key1=value1;" style="width:100%; padding:10px; border: 1px solid #10b981; border-radius:6px; margin-bottom:10px; box-sizing:border-box; resize: vertical; display: none;">{{ cfg.yun139_mail_cookie }}</textarea>
                                 
                                 <input type="text" name="yun139_phone" value="{{ cfg.yun139_phone }}" placeholder="主号 139 手机号" style="border-color:#10b981;">
                                 <input type="password" name="yun139_password" value="{{ cfg.yun139_password }}" placeholder="主号 139 密码" style="border-color:#10b981;">
@@ -1004,7 +2023,7 @@ ADMIN_HTML = """
                                     <span onclick="const t = document.getElementById('cookie_textarea_2'); t.style.display = t.style.display === 'none' ? 'block' : 'none';" style="cursor: pointer; color: #8b5cf6; font-size: 12px; font-weight: bold; padding: 3px 8px; background: #ede9fe; border: 1px solid #c4b5fd; border-radius: 4px; transition: 0.2s;">[ 展开 / 折叠 ]</span>
                                 </div>
                                 <span style="font-size:12px; color:#666; display:block; margin-bottom:5px;">如不启用容灾则直接留空即可</span>
-                                <textarea id="cookie_textarea_2" name="yun139_mail_cookie_2" rows="3" placeholder="备用号 Cookie: key1=value1;" style="width:100%; padding:10px; border: 1px solid #8b5cf6; border-radius:6px; margin-bottom:10px; box-sizing:border-box; resize: vertical; display: {{ 'none' if cfg.get('yun139_mail_cookie_2') else 'block' }};">{{ cfg.get('yun139_mail_cookie_2', '') }}</textarea>
+                                <textarea id="cookie_textarea_2" name="yun139_mail_cookie_2" rows="3" placeholder="备用号 Cookie: key1=value1;" style="width:100%; padding:10px; border: 1px solid #8b5cf6; border-radius:6px; margin-bottom:10px; box-sizing:border-box; resize: vertical; display: none;">{{ cfg.get('yun139_mail_cookie_2', '') }}</textarea>
                                 
                                 <input type="text" name="yun139_phone_2" value="{{ cfg.get('yun139_phone_2', '') }}" placeholder="备用号 139 手机号" style="border-color:#8b5cf6;">
                                 <input type="password" name="yun139_password_2" value="{{ cfg.get('yun139_password_2', '') }}" placeholder="备用号 139 密码" style="border-color:#8b5cf6;">
@@ -1057,7 +2076,7 @@ ADMIN_HTML = """
                         </div>
                     </div>
                 </div>
-                <button type="submit" style="width:100%; margin-top:15px; font-size:16px;">💾 写入配置并重启四核矩阵引擎</button>
+                <button type="submit" style="width:100%; margin-top:15px; font-size:16px;">💾 写入配置并重启双端引擎</button>
             </form>
         </div><div style="height: 40px;"></div>
     </div>
@@ -1075,6 +2094,9 @@ ADMIN_HTML = """
             if(confirm('⚠️ 确定要清空 139 移动云盘回收站吗？')) { 
                 fetch('/api/clear_139', {method: 'POST'}).then(r => alert('🟠 139 回收站清理指令已下发！请看上方日志。')); 
             } 
+        }
+        function checkin139() {
+            fetch('/api/checkin_139', {method: 'POST'}).then(r => alert('📅 139 双号签到指令已下发！请看上方系统控制台日志。'));
         }
         function clearAllCache() { if(confirm('⚠️ 确定要清空吗？')) { fetch('/api/clear_all', {method: 'POST'}).then(r => alert('🚀 核弹已发射！')); } }
         function fetchLogs() {
@@ -1140,9 +2162,248 @@ ADMIN_HTML = """
                 prompt('请手动复制以下注册链接：', url);
             }
         }
+        let qrPollTimer = null;
+        function close189QrModal() {
+            if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
+            document.getElementById('qr189Modal').style.display = 'none';
+        }
+        function open189QrModal(slotIdx) {
+            close189QrModal();
+            const modal = document.getElementById('qr189Modal');
+            const title = document.getElementById('qr189Title');
+            const img = document.getElementById('qr189Img');
+            const status = document.getElementById('qr189Status');
+            title.textContent = '📱 天翼云盘 App 扫码登录（卡槽 ' + (slotIdx + 1) + '）';
+            img.style.display = 'none';
+            img.src = '';
+            status.style.color = '#2563eb';
+            status.textContent = '正在向天翼云申请登录二维码...';
+            modal.style.display = 'flex';
+
+            fetch('/api/189_qr/start', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({slot: slotIdx})
+            }).then(r => r.json()).then(res => {
+                if (res.code !== 200 || !res.qr_img) {
+                    status.style.color = '#ef4444';
+                    status.textContent = '❌ 获取二维码失败：' + (res.msg || '未知错误');
+                    return;
+                }
+                img.src = res.qr_img;
+                img.style.display = 'block';
+                status.textContent = '请打开手机天翼云盘 App 扫一扫确认登录...';
+                const token = res.token;
+                qrPollTimer = setInterval(() => {
+                    fetch('/api/189_qr/poll', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({token: token})
+                    }).then(r => r.json()).then(pr => {
+                        if (pr.status === 'waiting') {
+                            status.style.color = '#2563eb';
+                            status.textContent = pr.msg;
+                        } else if (pr.status === 'scanned') {
+                            status.style.color = '#d97706';
+                            status.textContent = pr.msg;
+                        } else if (pr.status === 'success') {
+                            clearInterval(qrPollTimer); qrPollTimer = null;
+                            status.style.color = '#10b981';
+                            status.textContent = '✅ ' + pr.msg + ' 正在刷新页面...';
+                            setTimeout(() => { window.location.href = '/admin?msg=' + encodeURIComponent(pr.msg); }, 1000);
+                        } else {
+                            clearInterval(qrPollTimer); qrPollTimer = null;
+                            status.style.color = '#ef4444';
+                            status.textContent = '❌ ' + (pr.msg || '二维码已失效');
+                        }
+                    }).catch(() => {});
+                }, 2000);
+            }).catch(err => {
+                status.style.color = '#ef4444';
+                status.textContent = '❌ 请求异常：' + err;
+            });
+        }
+        function import189Cookie(slotIdx) {
+            const el = document.getElementById('cookie_189_input_' + slotIdx);
+            const raw = el.value.trim();
+            if (!raw) { alert('请先粘贴 Cookie 内容！'); return; }
+            fetch('/api/189_cookie', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({slot: slotIdx, cookie: raw})
+            }).then(r => r.json()).then(res => {
+                if (res.code === 200) {
+                    alert('✅ ' + res.msg);
+                    window.location.href = '/admin?msg=' + encodeURIComponent(res.msg);
+                } else {
+                    alert('❌ 导入失败：' + (res.msg || '未知错误'));
+                }
+            }).catch(e => alert('❌ 请求异常：' + e));
+        }
+        let h189PollTimer = null;
+        let h189LastData = null;
+
+        function searchHealth189() {
+            const source = document.getElementById('h189Source').value;
+            const q = document.getElementById('h189Query').value.trim();
+            const sel = document.getElementById('h189DirSelect');
+            sel.innerHTML = '<option value="">正在扫描目录...</option>';
+            fetch('/api/health189/search?source=' + encodeURIComponent(source) + '&q=' + encodeURIComponent(q))
+                .then(r => r.json()).then(res => {
+                    if (res.code !== 200) {
+                        sel.innerHTML = '<option value="">❌ ' + (res.msg || '搜索失败') + '</option>';
+                        return;
+                    }
+                    const list = res.data || [];
+                    if (list.length === 0) {
+                        sel.innerHTML = '<option value="">未找到匹配目录，请换个关键词</option>';
+                        return;
+                    }
+                    sel.innerHTML = list.map(it =>
+                        `<option value="${it.rel_dir.replace(/"/g, '&quot;')}">${it.rel_dir} (${it.count} 个文件)</option>`
+                    ).join('');
+                }).catch(e => {
+                    sel.innerHTML = '<option value="">❌ 请求异常: ' + e + '</option>';
+                });
+        }
+
+        function startHealth189() {
+            const source = document.getElementById('h189Source').value;
+            const rel_dir = document.getElementById('h189DirSelect').value;
+            if (!rel_dir) { alert('请先搜索并选择一个剧集或电影目录！'); return; }
+            fetch('/api/health189/start', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({source, rel_dir})
+            }).then(r => r.json()).then(res => {
+                if (res.code !== 200) { alert('❌ ' + (res.msg || '启动失败')); return; }
+                pollHealth189();
+                if (!h189PollTimer) h189PollTimer = setInterval(pollHealth189, 1500);
+            }).catch(e => alert('❌ 请求异常: ' + e));
+        }
+
+        function stopHealth189() {
+            fetch('/api/health189/stop', {method: 'POST'}).then(() => pollHealth189());
+        }
+
+        function pollHealth189() {
+            fetch('/api/health189/status').then(r => r.json()).then(res => {
+                if (res.code !== 200 || !res.data) return;
+                const d = res.data;
+                h189LastData = d;
+                const box = document.getElementById('h189ProgressBox');
+                const startBtn = document.getElementById('h189StartBtn');
+                const stopBtn = document.getElementById('h189StopBtn');
+
+                if (!d.running && d.total === 0 && (!d.items || d.items.length === 0)) {
+                    box.style.display = 'none';
+                    return;
+                }
+                box.style.display = 'block';
+                startBtn.disabled = !!d.running;
+                stopBtn.style.display = d.running ? 'inline-block' : 'none';
+
+                const statusBadge = d.running
+                    ? '<span style="color:#2563eb;">⏳ 体检中</span>'
+                    : '<span style="color:#10b981;">✅ 已结束</span>';
+                document.getElementById('h189Summary').innerHTML =
+                    `${statusBadge} <code>${d.rel_dir}</code> | 进度: ${d.checked}/${d.total} | ` +
+                    `<span style="color:#10b981;">存活 ${d.ok_count}</span> · ` +
+                    `<span style="color:#ef4444;">失效 ${d.dead_count}</span>` +
+                    (d.error_count ? ` · <span style="color:#d97706;">异常 ${d.error_count}</span>` : '');
+                document.getElementById('h189Current').textContent =
+                    d.running && d.current_file ? ('当前检测: ' + d.current_file) : '';
+
+                renderHealth189Items();
+
+                if (!d.running && h189PollTimer) {
+                    clearInterval(h189PollTimer);
+                    h189PollTimer = null;
+                }
+            }).catch(() => {});
+        }
+
+        function renderHealth189Items() {
+            if (!h189LastData) return;
+            const items = h189LastData.items || [];
+            const showAll = document.getElementById('h189ShowAll').checked;
+            const deadUndeleted = items.filter(it => (it.status === 'dead' || it.status === 'blacklist') && !it.deleted);
+            const delAllBtn = document.getElementById('h189DelAllBtn');
+            delAllBtn.style.display = (!h189LastData.running && deadUndeleted.length > 0) ? 'inline-block' : 'none';
+            delAllBtn.textContent = `🗑️ 一键联动删除全部失效项 (${deadUndeleted.length})`;
+
+            const visible = showAll ? items : items.filter(it => it.status !== 'ok');
+            const listEl = document.getElementById('h189List');
+            if (visible.length === 0) {
+                listEl.innerHTML = h189LastData.running
+                    ? '<div style="color:#64748b; padding:6px 0;">暂未发现失效文件，持续检测中...</div>'
+                    : '<div style="color:#10b981; font-weight:bold; padding:6px 0;">🎉 太棒了！该目录下已检文件在 189 秒传池中全部存活！</div>';
+                return;
+            }
+            listEl.innerHTML = visible.map((it) => {
+                const idx = items.indexOf(it);
+                let tag = '<span style="color:#10b981; font-weight:bold;">[存活]</span>';
+                if (it.status === 'blacklist') tag = '<span style="color:#dc2626; font-weight:bold;">[🚫黑名单]</span>';
+                else if (it.status === 'dead') tag = '<span style="color:#ef4444; font-weight:bold;">[❌已掉种]</span>';
+                else if (it.status === 'error') tag = '<span style="color:#d97706; font-weight:bold;">[异常]</span>';
+                else if (it.status === 'skipped') tag = '<span style="color:#94a3b8;">[跳过]</span>';
+
+                let actionBtn = '';
+                if (it.status === 'dead' || it.status === 'blacklist') {
+                    actionBtn = it.deleted
+                        ? '<span style="color:#94a3b8; font-size:12px;">已清理</span>'
+                        : `<button type="button" onclick="deleteOneHealth189(${idx})" style="padding:3px 8px; font-size:11px; background:#ef4444; flex-shrink:0;">🗑️ 联动删除</button>`;
+                }
+                return `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 4px; border-bottom:1px dashed #e2e8f0;">
+                    <div style="word-break:break-all;">${tag} <b>${it.rel_path}</b> ${it.size_str ? '(' + it.size_str + ')' : ''} <span style="color:#64748b;">— ${it.msg}</span></div>
+                    ${actionBtn}
+                </div>`;
+            }).join('');
+        }
+
+        function deleteOneHealth189(idx) {
+            if (!h189LastData || !h189LastData.items || !h189LastData.items[idx]) return;
+            const it = h189LastData.items[idx];
+            if (!confirm(`确定联动删除失效文件？\n\n文件: ${it.rel_path}\n\n将同时清理本地模式A/B STRM 及同 MD5 的本地 CAS（不误删已重传的新洗码文件）。`)) return;
+            _doDeleteHealth189([{abs_path: it.abs_path, md5: it.md5}]);
+        }
+
+        function deleteAllDeadHealth189() {
+            if (!h189LastData || !h189LastData.items) return;
+            const targets = h189LastData.items.filter(it => (it.status === 'dead' || it.status === 'blacklist') && !it.deleted)
+                .map(it => ({abs_path: it.abs_path, md5: it.md5}));
+            if (targets.length === 0) return;
+            if (!confirm(`确定一键联动删除全部 ${targets.length} 个失效文件？\n\n将同时清理对应的本地 STRM（含模式A/B）及同 MD5 的本地 CAS。`)) return;
+            _doDeleteHealth189(targets);
+        }
+
+        function _doDeleteHealth189(itemsPayload) {
+            fetch('/api/health189/delete', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({items: itemsPayload})
+            }).then(r => r.json()).then(res => {
+                if (res.code === 200) {
+                    alert('✅ ' + res.msg);
+                    pollHealth189();
+                } else {
+                    alert('❌ ' + (res.msg || '删除失败'));
+                }
+            }).catch(e => alert('❌ 请求异常: ' + e));
+        }
+
+        pollHealth189();
         loadInvites();
         setInterval(fetchLogs, 2000); fetchLogs();
     </script>
+    <div id="qr189Modal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.65); z-index:9999; align-items:center; justify-content:center; padding:16px;">
+        <div style="background:#fff; border-radius:12px; max-width:340px; width:100%; padding:22px; text-align:center; box-shadow:0 20px 40px rgba(0,0,0,0.3);">
+            <h3 id="qr189Title" style="margin:0 0 12px; font-size:15px; border:none; padding:0;">📱 天翼云盘扫码登录</h3>
+            <img id="qr189Img" src="" alt="QR Code" style="width:210px; height:210px; margin:10px auto; border:1px solid #e2e8f0; border-radius:8px; display:none;">
+            <div id="qr189Status" style="font-size:13px; font-weight:600; margin:12px 0; min-height:20px;"></div>
+            <button type="button" onclick="close189QrModal()" style="background:#64748b; width:100%;">关闭窗口</button>
+        </div>
+    </div>
 </body>
 </html>
 """
@@ -1182,15 +2443,19 @@ class TianyiFinalUploader:
         return str(D)
 
     def get_rsa_key(self, session_key):
-        if session_key in self.rsa_keys: return self.rsa_keys[session_key]
+        cached = self.rsa_keys.get(session_key)
+        if cached and time.time() < cached.get('_cache_expire_ts', 0):
+            return cached
+        self.rsa_keys.pop(session_key, None)
         url = f"https://cloud.189.cn/api/security/generateRsaKey.action?sessionKey={urllib.parse.quote(session_key)}"
         for _ in range(3):
             try:
                 res = self.session.get(url, headers=self.get_base_headers(session_key), timeout=10).json()
                 if 'pubKey' in res:
+                    res['_cache_expire_ts'] = _calc_rsa_expire_ts(res)
                     self.rsa_keys[session_key] = res
                     return res
-                if str(res.get('res_code')) == '111' or 'Session' in str(res): raise Exception("公钥获取拦截_AUTH_FAIL")
+                if str(res.get('res_code')) == '111' or is_189_auth_error(res): raise Exception(f"公钥获取拦截_AUTH_FAIL: {res}")
             except Exception as e: 
                 if "AUTH_FAIL" in str(e): raise e
             time.sleep(2)
@@ -1214,7 +2479,7 @@ class TianyiFinalUploader:
         all_items = []
         params = {"familyId": family_id, "folderId": folder_id, "pageSize": 60, "sessionKey": session_key}
         res = self.session.get("https://cloud.189.cn/api/open/family/file/listFiles.action", params=params, headers=self.get_base_headers(session_key), timeout=10).json()
-        if str(res.get('res_code')) == '111' or 'Session' in str(res): raise Exception("接口返回111_AUTH_FAIL")
+        if str(res.get('res_code')) == '111' or is_189_auth_error(res): raise Exception(f"接口返回111_AUTH_FAIL: {res}")
         for f in res.get('fileListAO', {}).get('fileList', []): all_items.append({'fileName': f['name'], 'fileId': f['id']})
         return all_items
 
@@ -1233,28 +2498,68 @@ class TianyiFinalUploader:
         except: pass
         return False
 
-    def rapid_upload(self, family_id, parent_folder_id, md5, size, smd5, safe_name, session_key):
-        req_id = str(uuid.uuid4())
-        slice_size = self._get_slice_size(size)  
+    def check_exists(self, family_id, parent_folder_id, md5, size, smd5, safe_name, session_key):
+        slice_size = self._get_slice_size(size)
         init_p = {'familyId': family_id, 'parentFolderId': parent_folder_id, 'fileName': urllib.parse.quote(safe_name), 'fileSize': str(size), 'sliceSize': slice_size, 'fileMd5': md5, 'sliceMd5': smd5, 'lazyCheck': '1', 'opertype': '3'}
-        url, h = self.build_request(init_p, '/family/initMultiUpload', req_id, session_key)
-        res = self.session.get(url, headers=h).json()
-        if res.get('code') != 'SUCCESS': 
-            msg_str = str(res.get('msg', ''))
-            if any(k in msg_str.lower() for k in ['session', 'privatekey', '111']): raise Exception(f"秒传初始化拒绝_AUTH_FAIL: {msg_str}")
-            raise Exception(f"秒传初始化失败: {msg_str}")
-        
-        up_id = res['data']['uploadFileId']
-        ck_p = {'familyId': family_id, 'fileMd5': md5, 'sliceMd5': smd5, 'uploadFileId': up_id}
-        url, h = self.build_request(ck_p, '/family/checkTransSecond', req_id, session_key)
-        if not self.session.get(url, headers=h).json().get('data', {}).get('fileDataExists'): raise Exception("云端无此文件")
-        
-        cm_p = {'familyId': family_id, 'uploadFileId': up_id, 'fileMd5': md5, 'sliceMd5': smd5, 'lazyCheck': '1', 'opertype': '3'}
-        url, h = self.build_request(cm_p, '/family/commitMultiUploadFile', req_id, session_key)
-        commit_res = self.session.get(url, headers=h).json()
-        file_info = commit_res.get('file')
-        if not file_info: raise Exception(f"秒传确认失败: {commit_res.get('msg', '未知错误')}")
-        return file_info['userFileId']
+        for _rsa_try in range(2):
+            req_id = str(uuid.uuid4())
+            url, h = self.build_request(init_p, '/family/initMultiUpload', req_id, session_key)
+            res = self.session.get(url, headers=h, timeout=10).json()
+            if res.get('code') != 'SUCCESS':
+                msg_str = str(res.get('msg', ''))
+                if _rsa_try == 0 and 'privatekey' in msg_str.lower():
+                    self.rsa_keys.pop(session_key, None)
+                    logger.info("[公钥刷新] 家庭云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                    continue
+                if is_189_auth_error(msg_str):
+                    raise Exception(f"探测初始化拒绝_AUTH_FAIL: {msg_str}")
+                raise Exception(f"探测初始化失败: {msg_str}")
+            up_id = res['data']['uploadFileId']
+            ck_p = {'familyId': family_id, 'fileMd5': md5, 'sliceMd5': smd5, 'uploadFileId': up_id}
+            url, h = self.build_request(ck_p, '/family/checkTransSecond', req_id, session_key)
+            ck_res = self.session.get(url, headers=h, timeout=10).json()
+            if _rsa_try == 0 and 'privatekey' in str(ck_res).lower():
+                self.rsa_keys.pop(session_key, None)
+                logger.info("[公钥刷新] 家庭云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                continue
+            return bool(ck_res.get('data', {}).get('fileDataExists'))
+
+    def rapid_upload(self, family_id, parent_folder_id, md5, size, smd5, safe_name, session_key):
+        slice_size = self._get_slice_size(size)
+        init_p = {'familyId': family_id, 'parentFolderId': parent_folder_id, 'fileName': urllib.parse.quote(safe_name), 'fileSize': str(size), 'sliceSize': slice_size, 'fileMd5': md5, 'sliceMd5': smd5, 'lazyCheck': '1', 'opertype': '3'}
+        for _rsa_try in range(2):
+            req_id = str(uuid.uuid4())
+            url, h = self.build_request(init_p, '/family/initMultiUpload', req_id, session_key)
+            res = self.session.get(url, headers=h).json()
+            if res.get('code') != 'SUCCESS':
+                msg_str = str(res.get('msg', ''))
+                if _rsa_try == 0 and 'privatekey' in msg_str.lower():
+                    self.rsa_keys.pop(session_key, None)
+                    logger.info("[公钥刷新] 家庭云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                    continue
+                if is_189_auth_error(msg_str): raise Exception(f"秒传初始化拒绝_AUTH_FAIL: {msg_str}")
+                raise Exception(f"秒传初始化失败: {msg_str}")
+
+            up_id = res['data']['uploadFileId']
+            ck_p = {'familyId': family_id, 'fileMd5': md5, 'sliceMd5': smd5, 'uploadFileId': up_id}
+            url, h = self.build_request(ck_p, '/family/checkTransSecond', req_id, session_key)
+            ck_res = self.session.get(url, headers=h).json()
+            if _rsa_try == 0 and 'privatekey' in str(ck_res).lower():
+                self.rsa_keys.pop(session_key, None)
+                logger.info("[公钥刷新] 家庭云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                continue
+            if not ck_res.get('data', {}).get('fileDataExists'): raise Exception("云端无此文件")
+
+            cm_p = {'familyId': family_id, 'uploadFileId': up_id, 'fileMd5': md5, 'sliceMd5': smd5, 'lazyCheck': '1', 'opertype': '3'}
+            url, h = self.build_request(cm_p, '/family/commitMultiUploadFile', req_id, session_key)
+            commit_res = self.session.get(url, headers=h).json()
+            if _rsa_try == 0 and 'privatekey' in str(commit_res).lower():
+                self.rsa_keys.pop(session_key, None)
+                logger.info("[公钥刷新] 家庭云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                continue
+            file_info = commit_res.get('file')
+            if not file_info: raise Exception(f"秒传确认失败: {commit_res.get('msg', '未知错误')}")
+            return file_info['userFileId']
 
     def get_download_url(self, family_id, file_id, session_key, client_ua):
         url = "https://cloud.189.cn/api/open/family/file/getFileDownloadUrl.action"
@@ -1761,6 +3066,258 @@ class Cloud139NativeEngine:
         except Exception as e:
             logger.error(f"[销毁报错] 139云盘：{name}: {e}")
 
+    def _safe_json(self, resp, step_name):
+        try:
+            return resp.json()
+        except Exception:
+            raw_txt = re.sub(r"<[^>]+>", " ", resp.text or "")
+            snippet = re.sub(r"\s+", " ", raw_txt).strip()[:120]
+            raise Exception(f"{step_name} 返回非JSON (HTTP {resp.status_code}): {snippet or '空响应'}")
+
+    def _get_caiyun_jwt(self, auth):
+        account = self.get_account(auth)
+        auth_clean = auth.strip()
+        auth_val = auth_clean if auth_clean.startswith("Basic") else "Basic " + auth_clean
+        no_proxy = {"http": None, "https": None}
+        r1 = requests.post(
+            "https://orches.yun.139.com/orchestration/auth-rebuild/token/v1.0/querySpecToken",
+            json={"account": account, "toSourceId": "001005"},
+            headers={
+                "Authorization": auth_val,
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/plain, */*",
+                "Origin": "https://yun.139.com",
+                "Referer": "https://yun.139.com/",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0"
+            },
+            proxies=no_proxy,
+            timeout=15
+        )
+        spec_resp = self._safe_json(r1, "步骤1-querySpecToken")
+        sso_token = (spec_resp.get("data") or {}).get("token", "")
+        if not sso_token:
+            raise Exception(f"换取 ssoToken 失败: {spec_resp.get('message', spec_resp)}")
+
+        mcloud_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MCloudApp/13.4.1 iPhone AppLanguage/zh-CN"
+        # 1. 获取服务器时间戳（对齐前端 /ycloud/api/timestamp）
+        ts_val = int(time.time() * 1000)
+        try:
+            r_ts = requests.get(
+                "https://m.mcloud.139.com/ycloud/api/timestamp",
+                headers={"User-Agent": mcloud_ua, "Referer": "https://m.mcloud.139.com/"},
+                proxies=no_proxy,
+                timeout=10
+            )
+            ts_json = r_ts.json()
+            if ts_json and ts_json.get("result"):
+                ts_val = ts_json["result"]
+        except Exception:
+            pass
+
+        # 2. 按前端源码 1:1 计算 x-signature 防篡改签名
+        sign_key = "sekaMdYYLIZfbCfm"
+        req_id = str(uuid.uuid4())
+        nonce = str(uuid.uuid4())
+        sig = hashlib.md5(f"{sign_key}{req_id}{ts_val}{nonce}{sign_key}".encode("utf-8")).hexdigest()
+
+        jwt_headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json;charset=UTF-8",
+            "X-Requested-With": "XMLHttpRequest",
+            "x-request-id": req_id,
+            "x-timestamp": str(ts_val),
+            "x-nonce": nonce,
+            "x-signature": sig,
+            "activityId": "sign_in_3",
+            "appVersion": "13.4.1.0",
+            "Origin": "https://m.mcloud.139.com",
+            "Referer": f"https://m.mcloud.139.com/portal/mobilecloud/index.html?path=newsignin&sourceid=1097&enableShare=1&token={urllib.parse.quote(sso_token)}&targetSourceId=001005",
+            "User-Agent": mcloud_ua
+        }
+        tyrz_payload = {
+            "token": sso_token,
+            "openAccount": 0,
+            "marketName": "sign_in_3",
+            "sourceId": "1097"
+        }
+        r2 = requests.post(
+            "https://m.mcloud.139.com/ycloud/auth-service/auth/tyrzLogin",
+            json=tyrz_payload,
+            headers=jwt_headers,
+            proxies=no_proxy,
+            timeout=15
+        )
+        jwt_resp = self._safe_json(r2, "步骤2-tyrzLogin")
+        res_obj = jwt_resp.get("result") if isinstance(jwt_resp.get("result"), dict) else {}
+        data_obj = jwt_resp.get("data") if isinstance(jwt_resp.get("data"), dict) else {}
+        jwt_token = (
+            res_obj.get("token", "")
+            or res_obj.get("jwtToken", "")
+            or data_obj.get("token", "")
+            or data_obj.get("jwtToken", "")
+            or r2.cookies.get("jwtToken", "")
+        )
+        if not jwt_token:
+            raise Exception(f"换取 jwtToken 失败: {jwt_resp}")
+        return jwt_token, account
+
+    def checkin_slot(self, slot_idx):
+        auth = self.ensure_auth(slot_idx)
+        try:
+            jwt_token, account = self._get_caiyun_jwt(auth)
+        except Exception:
+            token_file = self._get_token_cache_path(slot_idx)
+            if os.path.exists(token_file):
+                os.remove(token_file)
+            auth = self.ensure_auth(slot_idx)
+            jwt_token, account = self._get_caiyun_jwt(auth)
+
+        no_proxy = {"http": None, "https": None}
+        mcloud_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MCloudApp/13.4.1 iPhone AppLanguage/zh-CN"
+        headers = {
+            "jwtToken": jwt_token,
+            "jwttoken": jwt_token,
+            "Cookie": f"jwtToken={jwt_token}",
+            "Accept": "*/*",
+            "appversion": "13.4.1.0",
+            "activityid": "sign_in_3",
+            "Origin": "https://m.mcloud.139.com",
+            "Referer": "https://m.mcloud.139.com/portal/mobilecloud/index.html?path=newsignin&sourceid=1097&enableShare=1&targetSourceId=001005",
+            "User-Agent": mcloud_ua
+        }
+        acc_mask = f"{account[:3]}****{account[-4:]}" if len(account) >= 7 else account
+
+        # 1. 新版每日签到状态查询 (infoV3)
+        r_sign = requests.get(
+            "https://m.mcloud.139.com/ycloud/signin/page/infoV3?client=app",
+            headers=headers, proxies=no_proxy, timeout=15
+        )
+        sign_resp = self._safe_json(r_sign, "步骤3-infoV3")
+        sign_res = sign_resp.get("result") or {}
+        today_signed = bool(sign_res.get("todaySignIn"))
+
+        # 2. 若今日未签，调用新版 startSignIn 触发签到
+        if not today_signed:
+            try:
+                r_do = requests.get(
+                    "https://m.mcloud.139.com/ycloud/signin/page/startSignIn?client=app",
+                    headers=headers, proxies=no_proxy, timeout=15
+                )
+                do_resp = self._safe_json(r_do, "步骤3b-startSignIn")
+                if do_resp.get("code") == 0 or do_resp.get("msg") == "success":
+                    today_signed = True
+                    # 刷新一次 infoV3 拿最新积分
+                    r_sign2 = requests.get(
+                        "https://m.mcloud.139.com/ycloud/signin/page/infoV3?client=app",
+                        headers=headers, proxies=no_proxy, timeout=15
+                    )
+                    sign_res = (self._safe_json(r_sign2, "步骤3c-infoV3刷新").get("result")) or sign_res
+            except Exception as se:
+                logger.warning(f"[139签到] 卡槽 {slot_idx} startSignIn 提示: {se}")
+
+        total_val = sign_res.get("total", sign_res.get("aiBean", "未知"))
+        to_receive = sign_res.get("toReceive", 0)
+
+        # 3. 领取待领签到奖励
+        if to_receive == 1:
+            try:
+                requests.get("https://m.mcloud.139.com/ycloud/signin/page/receive", headers=headers, proxies=no_proxy, timeout=15)
+            except:
+                pass
+
+        # 4. 新版日常小任务列表 (POST taskListV3，兼容数组与字典结构)
+        done_tasks = []
+        skip_kws = ("开通", "购买", "充值", "付费", "邀请", "好友", "订购", "会员", "分享", "备份", "通知", "绑定", "上传", "相机", "问卷")
+        block_steps = {"nda", "interfacecallback", "wechatbinding", "reservationstep"}
+        try:
+            t_headers = dict(headers)
+            t_headers["Content-Type"] = "application/json;charset=UTF-8"
+            t_resp = requests.post(
+                "https://m.mcloud.139.com/ycloud/signin/task/taskListV3",
+                json={"marketname": "sign_in_3", "client": 1, "clientVersion": "13.4.1"},
+                headers=t_headers, proxies=no_proxy, timeout=15
+            ).json()
+            t_res = t_resp.get("result")
+            task_groups = []
+            if isinstance(t_res, list):
+                task_groups = t_res
+            elif isinstance(t_res, dict):
+                for gk in ("day", "new", "month"):
+                    if isinstance(t_res.get(gk), list):
+                        task_groups.extend(t_res[gk])
+
+            for task in task_groups:
+                if not isinstance(task, dict):
+                    continue
+                tid = task.get("id")
+                tname = re.sub(r"<[^>]+>", "", str(task.get("name") or "")).strip()
+                tstate = str(task.get("state") or "")
+                tgroup = str(task.get("groupid") or "")
+                step_set = set(task.get("stepTypeSet") or [])
+                if not tid or tstate == "FINISH" or task.get("enable") == 0 or tgroup == "hidden":
+                    continue
+                if any(kw in tname for kw in skip_kws):
+                    continue
+                if step_set & block_steps:
+                    continue
+                can_click = (tstate == "WAIT_FINISH") or (tstate == "WAIT" and "click" in step_set and "sendcloud" in step_set)
+                if can_click:
+                    try:
+                        c_resp = requests.get(
+                            f"https://m.mcloud.139.com/ycloud/signin/task/click?key=task&id={tid}",
+                            headers=headers, proxies=no_proxy, timeout=10
+                        ).json()
+                        if c_resp.get("code") == 0 or c_resp.get("msg") == "success":
+                            done_tasks.append(tname or f"任务{tid}")
+                        time.sleep(1)
+                    except:
+                        pass
+
+            if done_tasks:
+                try:
+                    requests.get("https://m.mcloud.139.com/ycloud/signin/page/receive", headers=headers, proxies=no_proxy, timeout=15)
+                    r_ref = requests.get("https://m.mcloud.139.com/ycloud/signin/page/infoV3?client=app", headers=headers, proxies=no_proxy, timeout=15)
+                    ref_res = (self._safe_json(r_ref, "步骤4-领奖刷新").get("result")) or {}
+                    if ref_res:
+                        total_val = ref_res.get("total", ref_res.get("aiBean", total_val))
+                except:
+                    pass
+        except Exception as te:
+            logger.warning(f"[139签到] 卡槽 {slot_idx} 日常小任务列表获取跳过: {te}")
+
+        sign_txt = "已签到" if today_signed else "签到未确认"
+        task_txt = f"完成小任务 {len(done_tasks)} 项 ({', '.join(done_tasks[:3])})" if done_tasks else "无可自动完成的浏览任务"
+        summary = f"卡槽 {slot_idx} ({acc_mask}): ✅ {sign_txt} | 当前AI豆/云朵: {total_val} | {task_txt}"
+        logger.info(f"[139签到] {summary}")
+        return summary
+
+    def checkin_all_slots(self, manual=False):
+        cfg = read_config()
+        mode_tag = "手动触发" if manual else "每日定时"
+        logger.info(f"[139签到] 📅 开始执行移动云盘双号签到 ({mode_tag})...")
+        results = []
+        for slot in [1, 2]:
+            suffix = "" if slot == 1 else "_2"
+            if (
+                not cfg.get(f"yun139_phone{suffix}")
+                and not cfg.get(f"yun139_mail_cookie{suffix}")
+                and not cfg.get(f"yun139_token{suffix}")
+            ):
+                continue
+            try:
+                res_line = self.checkin_slot(slot)
+                results.append(res_line)
+            except Exception as e:
+                err_line = f"卡槽 {slot}: ❌ 签到失败 ({e})"
+                logger.error(f"[139签到] {err_line}")
+                results.append(err_line)
+            time.sleep(2)
+
+        if results:
+            send_push("📅 移动云盘双号签到报告", "<br>".join(results))
+        else:
+            logger.warning("[139签到] ⚠️ 未检测到任何已配置的 139 账号卡槽。")
+
     def empty_recycle_bin(self):
         cfg = read_config()
         control_host = cfg.get("yun139_control_host", "").strip() or "https://personal-kd-njs.yun.139.com"
@@ -1957,7 +3514,10 @@ class TianyiPersonalUploader:
         return {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Cookie': cookie, 'Accept': 'application/json;charset=UTF-8'}
 
     def get_rsa_key(self, session_key, cookie):
-        if session_key in self.rsa_keys: return self.rsa_keys[session_key]
+        cached = self.rsa_keys.get(session_key)
+        if cached and time.time() < cached.get('_cache_expire_ts', 0):
+            return cached
+        self.rsa_keys.pop(session_key, None)
         ts = self._get_timestamp()
         sign = self._md5(f"AppKey={self.app_key}&Timestamp={ts}")
         url = f"https://cloud.189.cn/api/security/generateRsaKey.action?sessionKey={urllib.parse.quote(session_key)}"
@@ -1966,6 +3526,7 @@ class TianyiPersonalUploader:
         try:
             res = self.session.get(url, headers=h, timeout=10).json()
             if 'pubKey' in res:
+                res['_cache_expire_ts'] = _calc_rsa_expire_ts(res)
                 self.rsa_keys[session_key] = res
                 return res
             raise Exception(f"获取个人云公钥失败: {res}")
@@ -2006,30 +3567,79 @@ class TianyiPersonalUploader:
         except: pass
         return False
 
-    def rapid_upload_personal(self, folder_id, md5, size, smd5, safe_name, session_key, cookie):
+    def check_exists_personal(self, folder_id, md5, size, smd5, safe_name, session_key, cookie):
         f_md5, s_md5 = str(md5).upper(), str(smd5).upper()
-        items = self.get_personal_items(folder_id, cookie)
-        for i in items:
-            if i['fileName'] == safe_name or f_md5 in i['fileName']: return i['fileId']
-
-        req_id = str(uuid.uuid4())
         slice_size = self._get_slice_size(size)
-        
         init_p = {'parentFolderId': folder_id, 'fileName': self._encode_uri(safe_name), 'fileSize': str(size), 'sliceSize': slice_size, 'fileMd5': f_md5, 'sliceMd5': s_md5, 'lazyCheck': '1', 'opertype': '3'}
-        url, h = self.build_request(init_p, '/person/initMultiUpload', req_id, session_key, cookie)
-        res = self.session.get(url, headers=h, timeout=10).json()
-        
-        if res.get('code') == 'SUCCESS':
+        for _rsa_try in range(2):
+            req_id = str(uuid.uuid4())
+            url, h = self.build_request(init_p, '/person/initMultiUpload', req_id, session_key, cookie)
+            res = self.session.get(url, headers=h, timeout=10).json()
+            if res.get('code') != 'SUCCESS':
+                msg_str = str(res.get('msg', ''))
+                if _rsa_try == 0 and 'privatekey' in msg_str.lower():
+                    self.rsa_keys.pop(session_key, None)
+                    logger.info("[公钥刷新] 个人云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                    continue
+                if is_189_auth_error(msg_str):
+                    raise Exception(f"个人云探测拒绝_AUTH_FAIL: {msg_str}")
+                raise Exception(f"个人云探测失败: {msg_str}")
             up_id = res['data']['uploadFileId']
             ck_p = {'fileMd5': f_md5, 'sliceMd5': s_md5, 'uploadFileId': up_id}
             url, h = self.build_request(ck_p, '/person/checkTransSecond', req_id, session_key, cookie)
-            if self.session.get(url, headers=h, timeout=10).json().get('data', {}).get('fileDataExists'):
-                cm_p = {'uploadFileId': up_id, 'fileMd5': f_md5, 'sliceMd5': s_md5, 'lazyCheck': '1', 'opertype': '3'}
-                url, h = self.build_request(cm_p, '/person/commitMultiUploadFile', req_id, session_key, cookie)
-                cm_res = self.session.get(url, headers=h, timeout=10).json()
-                fid = cm_res.get('file', {}).get('id') or cm_res.get('file', {}).get('userFileId')
-                if fid: return fid
-        raise Exception(f"个人云秒传失败 (响应信息): {res}")
+            ck_res = self.session.get(url, headers=h, timeout=10).json()
+            if _rsa_try == 0 and 'privatekey' in str(ck_res).lower():
+                self.rsa_keys.pop(session_key, None)
+                logger.info("[公钥刷新] 个人云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                continue
+            return bool(ck_res.get('data', {}).get('fileDataExists'))
+
+    def rapid_upload_personal(self, folder_id, md5, size, smd5, safe_name, session_key, cookie, skip_existing_check=False):
+        f_md5, s_md5 = str(md5).upper(), str(smd5).upper()
+        if not skip_existing_check:
+            items = self.get_personal_items(folder_id, cookie)
+            for i in items:
+                if i['fileName'] == safe_name or f_md5 in i['fileName']: return i['fileId']
+
+        slice_size = self._get_slice_size(size)
+        init_p = {'parentFolderId': folder_id, 'fileName': self._encode_uri(safe_name), 'fileSize': str(size), 'sliceSize': slice_size, 'fileMd5': f_md5, 'sliceMd5': s_md5, 'lazyCheck': '1', 'opertype': '3'}
+        for _rsa_try in range(2):
+            req_id = str(uuid.uuid4())
+            url, h = self.build_request(init_p, '/person/initMultiUpload', req_id, session_key, cookie)
+            res = self.session.get(url, headers=h, timeout=10).json()
+            if _rsa_try == 0 and 'privatekey' in str(res).lower():
+                self.rsa_keys.pop(session_key, None)
+                logger.info("[公钥刷新] 个人云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                continue
+
+            if res.get('code') != 'SUCCESS':
+                msg_str = str(res.get('msg') or res)
+                if is_189_auth_error(msg_str):
+                    raise Exception(f"个人云秒传初始化拒绝_AUTH_FAIL: {msg_str}")
+                raise Exception(f"个人云秒传初始化失败: {msg_str}")
+
+            up_id = res['data']['uploadFileId']
+            ck_p = {'fileMd5': f_md5, 'sliceMd5': s_md5, 'uploadFileId': up_id}
+            url, h = self.build_request(ck_p, '/person/checkTransSecond', req_id, session_key, cookie)
+            ck_res = self.session.get(url, headers=h, timeout=10).json()
+            if _rsa_try == 0 and 'privatekey' in str(ck_res).lower():
+                self.rsa_keys.pop(session_key, None)
+                logger.info("[公钥刷新] 个人云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                continue
+            if not ck_res.get('data', {}).get('fileDataExists'):
+                raise Exception("云端无此文件")
+
+            cm_p = {'uploadFileId': up_id, 'fileMd5': f_md5, 'sliceMd5': s_md5, 'lazyCheck': '1', 'opertype': '3'}
+            url, h = self.build_request(cm_p, '/person/commitMultiUploadFile', req_id, session_key, cookie)
+            cm_res = self.session.get(url, headers=h, timeout=10).json()
+            if _rsa_try == 0 and 'privatekey' in str(cm_res).lower():
+                self.rsa_keys.pop(session_key, None)
+                logger.info("[公钥刷新] 个人云临时 RSA 公钥过期，已清空缓存并免重登直接重取...")
+                continue
+            fid = (cm_res.get('file') or {}).get('id') or (cm_res.get('file') or {}).get('userFileId')
+            if fid:
+                return fid
+            raise Exception(f"个人云秒传确认失败: {cm_res.get('msg') or cm_res}")
 
     def get_direct_url(self, file_id, session_key, cookie, client_ua=""):
         url = "https://cloud.189.cn/api/portal/getFileInfo.action"
@@ -2331,12 +3941,23 @@ def play():
         if match:
             end_byte = int(match.group(1))
             if 1 < end_byte < 2 * 1024 * 1024:
-                with cache_lock:
-                    tk = playback_tickets.get(str(pb_item))
-                    has_valid_ticket = isinstance(tk, dict) and time.time() < tk.get('expire', 0)
-                if not has_valid_ticket:
-                    logger.warning(f"[防刷拦截] 无点播通行证，拒绝极小预读嗅探 (Range: {range_header} | UA: {client_ua[:40]})")
-                    return "Sniff Blocked", 403
+                is_already_cached = False
+                if cas:
+                    try:
+                        _j_chk = parse_cas_content(cas)
+                        _md5_chk = str(_j_chk.get('md5') or _j_chk.get('fileMd5') or _j_chk.get('fileMD5') or '').upper()
+                        if _md5_chk:
+                            with cache_lock:
+                                is_already_cached = _md5_chk in upload_cache
+                    except:
+                        pass
+                if not is_already_cached:
+                    with cache_lock:
+                        tk = playback_tickets.get(str(pb_item))
+                        has_valid_ticket = isinstance(tk, dict) and time.time() < tk.get('expire', 0)
+                    if not has_valid_ticket:
+                        logger.warning(f"[防刷拦截] 无点播通行证，拒绝极小预读嗅探 (Range: {range_header} | UA: {client_ua[:40]})")
+                        return "Sniff Blocked", 403
 
     # ==========================================
     # ⚡ 模式 B：189 原生虚空直连解析
@@ -2782,7 +4403,7 @@ def play():
                 for i, acc in enumerate(cfg.get('accounts', [])):
                     fam_valid = bool(acc.get('family_id') and acc.get('family_folder_id'))
                     per_valid = bool(acc.get('personal_folder_id'))
-                    can_login = bool((acc.get('username') and acc.get('password')) or i == 3)
+                    can_login = bool((acc.get('username') and acc.get('password')) or i == 3 or os.path.exists(os.path.join(DB_DIR, f'cookies_{i+1}.json')))
                     if (fam_valid or per_valid) and (acc.get('session_key') or can_login):
                         valid_accs.append((i, acc))
                 
@@ -2851,7 +4472,7 @@ def play():
                                 real_fid = family_client.rapid_upload(fam_id, fam_fd, f_md5, raw_size, s_md5, safe_name, target_sk)
                                 logger.info(f"[{log_tag}秒传成功] {safe_name} ({human_size})")
                             else:
-                                logger.info(f"[{log_tag}秒传命中] {safe_name} ({human_size})")
+                                logger.info(f"[{log_tag}文件复用] {safe_name} ({human_size})")
                                 
                             download_url = family_client.get_download_url(fam_id, real_fid, target_sk, client_ua)
                         
@@ -2871,10 +4492,10 @@ def play():
                             logger.error(f"[{log_tag}版权拦截] 黑名单限制，强制阻断！")
                             break 
                             
-                        elif any(k in err_str for k in ["auth_fail", "session", "111", "notlogin"]):
+                        elif is_189_auth_error(e):
                             logger.warning(f"[{log_tag}凭证失效] 尝试执行自愈...")
 
-                            target_sk, target_cookie = refresh_account_logic(s_idx, cfg)
+                            target_sk, target_cookie = refresh_account_logic(s_idx, cfg, force_relogin=is_189_ip_mismatch_error(e))
                             if target_sk:
                                 try: 
                                     if c_type == 'personal':
@@ -2889,7 +4510,7 @@ def play():
                                             real_fid = family_client.rapid_upload(fam_id, fam_fd, f_md5, raw_size, s_md5, safe_name, target_sk)
                                             logger.info(f"[{log_tag}秒传成功] {safe_name} ({human_size})")
                                         else:
-                                            logger.info(f"[{log_tag}秒传命中] {safe_name} ({human_size})")
+                                            logger.info(f"[{log_tag}文件复用] {safe_name} ({human_size})")
                                             
                                         download_url = family_client.get_download_url(fam_id, real_fid, target_sk, client_ua)
                                         
@@ -3890,12 +5511,14 @@ def _admin_cookie_token():
 def _is_lan_admin_request():
     if request.headers.get('CF-Connecting-IP'):
         return False
-    host_only = request.host.split(':')[0]
-    lan_re = r'^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.0\.0\.1|localhost)$'
+    host_only = request.host.split(':')[0].lower()
+    lan_re = r'^(?:192\.168\.|10\.|172\.(?:1[6-9]|2[0-9]|3[0-1])\.|127\.0\.0\.1$|localhost$)'
     if not re.match(lan_re, host_only):
         return False
     xff = (request.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
-    ip = xff or (request.remote_addr or '')
+    ip = (xff or (request.remote_addr or '')).lower()
+    if ip.startswith('::ffff:'):
+        ip = ip[7:]
     return bool(re.match(lan_re, ip))
 
 def _is_admin_authed():
@@ -3946,8 +5569,12 @@ def _protect_admin_routes():
         '/api/invites',
         '/api/clear_all',
         '/api/clear_139',
+        '/api/checkin_139',
+        '/api/189_qr',
+        '/api/189_cookie',
         '/api/sync',
         '/api/sync_local',
+        '/api/health189',
     )
     if not any(p == pref or p.startswith(pref + '/') for pref in protected_prefixes):
         return None
@@ -4010,29 +5637,36 @@ def keep_alive_worker():
                 per_id = acc.get('personal_folder_id')
                 sk, cookie = acc.get('session_key'), acc.get('cookie')
                 
-                if not (acc.get('username') and acc.get('password')) and i != 3: continue
+                if not (sk or cookie or (acc.get('username') and acc.get('password')) or i == 3): continue
                 
                 if not has_checked:
                     logger.info("📡 [巡逻雷达] 正在对矩阵卡槽进行后台健康体检...")
                     has_checked = True
                 
                 is_alive = True
+                ip_mismatch = False
                 if (fam_id and fold_id and not sk) or (per_id and not cookie) or (i == 3 and not sk):
                     is_alive = False
                 
                 if is_alive and fam_id and fold_id and sk:
                     try: family_client.get_family_items(fam_id, fold_id, sk)
                     except Exception as e:
-                        if any(k in str(e).lower() for k in ["auth_fail", "111", "session"]): is_alive = False 
+                        if is_189_auth_error(e):
+                            logger.warning(f"⚠️ [巡逻细节] 卡槽 {i+1}(家庭云) 体检报错: {e}")
+                            if is_189_ip_mismatch_error(e): ip_mismatch = True
+                            is_alive = False 
                 
                 if is_alive and per_id and sk and cookie:
                     try: personal_client.get_personal_items(per_id, cookie)
                     except Exception as e:
-                        if any(k in str(e).lower() for k in ["auth_fail", "111", "session", "notlogin"]): is_alive = False
+                        if is_189_auth_error(e):
+                            logger.warning(f"⚠️ [巡逻细节] 卡槽 {i+1}(个人云) 体检报错: {e}")
+                            if is_189_ip_mismatch_error(e): ip_mismatch = True
+                            is_alive = False
                 
                 if not is_alive: 
                     logger.warning(f"⚠️ [巡逻预警] 发现卡槽 {i+1} 凭证异常或为空，立即激活自愈程序！")
-                    refresh_account_logic(i, cfg)
+                    refresh_account_logic(i, cfg, force_relogin=ip_mismatch)
                 
                 time.sleep(random.randint(5, 10))
             
@@ -4044,9 +5678,37 @@ def keep_alive_worker():
             
         time.sleep(3600) 
 
+def daily_checkin_139_worker():
+    record_file = os.path.join(DB_DIR, ".139_last_checkin.txt")
+    time.sleep(30)
+    while True:
+        try:
+            now_t = time.localtime()
+            today_str = time.strftime("%Y-%m-%d", now_t)
+            # 每天 08:15 之后自动执行一次，并通过本地文件防重启重复签到
+            if now_t.tm_hour > 8 or (now_t.tm_hour == 8 and now_t.tm_min >= 15):
+                last_day = ""
+                if os.path.exists(record_file):
+                    try:
+                        with open(record_file, "r", encoding="utf-8") as rf:
+                            last_day = rf.read().strip()
+                    except:
+                        pass
+                if last_day != today_str:
+                    cloud139_native.checkin_all_slots(manual=False)
+                    try:
+                        with open(record_file, "w", encoding="utf-8") as wf:
+                            wf.write(today_str)
+                    except:
+                        pass
+        except Exception as e:
+            logger.error(f"[139定时签到] 异常: {e}")
+        time.sleep(60)
+
 if __name__ == '__main__':
-    logger.info("[管家启动] 双头蛇引擎 V10 四核矩阵滑点版 启动完毕！")
+    logger.info("[管家启动] 双端引擎 V10.1 启动完毕！")
     threading.Thread(target=keep_alive_worker, daemon=True).start()
+    threading.Thread(target=daily_checkin_139_worker, daemon=True).start()
     t1 = threading.Thread(target=run_main)
     t2 = threading.Thread(target=run_302)
     t1.start()

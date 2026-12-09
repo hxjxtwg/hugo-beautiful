@@ -425,6 +425,7 @@ SETTINGS_FILE = os.path.join(DB_DIR, "settings.json")
 ROUTER_FILE = os.path.join(DB_DIR, "router.json") # 🌟 新增独立的字典文件
 
 last_login_time = 0
+relogin_lock = threading.Lock()
 
 def load_json(filepath):
     if os.path.exists(filepath):
@@ -691,8 +692,10 @@ class Cloud189:
         return False
 
     def save_cookies(self):
-        with open(COOKIES_FILE, 'w') as f:
+        tmp_file = f"{COOKIES_FILE}.tmp.{os.getpid()}"
+        with open(tmp_file, 'w', encoding='utf-8') as f:
             json.dump(requests.utils.dict_from_cookiejar(self.session.cookies), f)
+        os.replace(tmp_file, COOKIES_FILE)
 
     def getEncrypt(self):
         return self.session.post("https://open.e.189.cn/api/logbox/config/encryptConf.do", data={'appId': 'cloud'}, timeout=15).json()['data']['pubKey']
@@ -701,8 +704,8 @@ class Cloud189:
         rsp = self.session.get('https://cloud.189.cn/api/portal/loginUrl.action?redirectURL=https://cloud.189.cn/web/redirect.html?returnURL=/main.action', timeout=15)
         return parse.parse_qs(parse.urlparse(rsp.url).query)
 
-    def login(self, username, password):
-        if self.load_cookies():
+    def login(self, username, password, force_relogin=False):
+        if not force_relogin and self.load_cookies():
             logger.info("🍪 [系统] 成功加载本地免密通行证，跳过高危密码登录！")
             return
 
@@ -813,29 +816,32 @@ def get_all_share_files_recursive(info, folder_id=None, current_path=""):
 
 def auto_relogin(client_obj, force=False):
     global last_login_time
-    current_time = time.time()
-    
-    if not force and (current_time - last_login_time < 1800):
-        logger.warning("⏳ [系统] 检测到接口报错，防风控冷却锁生效，跳过登录！")
+    if not relogin_lock.acquire(blocking=False):
+        logger.info("⏳ [系统] 已有重登保活任务正在执行，自动合并跳过重复登录。")
         return False
-        
-    logger.info("🔄 [系统] 触发保活机制：正在彻底重洗内存与协议握手...")
+
     try:
+        current_time = time.time()
+        if not force and (current_time - last_login_time < 1800):
+            logger.warning("⏳ [系统] 检测到接口报错，防风控冷却锁生效，跳过登录！")
+            return False
+
+        logger.info("🔄 [系统] 触发保活机制：正在彻底重洗内存与协议握手...")
         client_obj.session = requests.session()
         client_obj.session.headers = {
             'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Accept": "application/json;charset=UTF-8",
         }
-        if os.path.exists(COOKIES_FILE):
-            os.remove(COOKIES_FILE)
-
-        client_obj.login(ENV_189_CLIENT_ID, ENV_189_CLIENT_SECRET)
+        # 不再提前删除 cookies.json，改为强制重登成功后原子覆盖写入，防止误触探针并避免外部读空
+        client_obj.login(ENV_189_CLIENT_ID, ENV_189_CLIENT_SECRET, force_relogin=True)
         last_login_time = time.time()
         logger.info("✅ [系统] 彻底洗牌重新登录成功！安全冷却锁已重置。")
         return True
     except Exception as e:
         logger.error(f"❌ [系统] 重新登录失败: {e}")
         return False
+    finally:
+        relogin_lock.release()
 # ==========================================
 # 🌟 139 专属独立全自动流水线 (挂载在 5255 端口 - 终极对齐 189)
 # ==========================================
@@ -1779,7 +1785,6 @@ def check_subscriptions(client_obj, force_target_id=None, is_first_run=False, ig
                 save_json(HISTORY_FILE, history_data)
                 continue
             elif any(kw in error_msg for kw in ["掉线", "失败", "拦截", "风控", "UNKNOWN_ERROR", "unknown"]): 
-                if os.path.exists(COOKIES_FILE): os.remove(COOKIES_FILE)
                 auto_relogin(client_obj, force=True)
 
     if global_cas_paths:
@@ -2121,13 +2126,15 @@ def main_control_loop(client_obj):
     def cookie_monitor():
         last_check_time = 0
         while True:
-            if not os.path.exists(COOKIES_FILE):
-                now = time.time()
-                if now - last_check_time > 60: 
-                    logger.warning("🚨 [探针] 发现 cookies.json 已被删除！立刻触发强制取钥重登...")
-                    last_check_time = now
-                    if auto_relogin(client_obj, force=True):
-                        notifier.send_message("✅ 察觉到外部调用需求，已成功重新获取并刷新 189 账号 Key！")
+            if not relogin_lock.locked() and not os.path.exists(COOKIES_FILE):
+                time.sleep(0.3)
+                if not relogin_lock.locked() and not os.path.exists(COOKIES_FILE):
+                    now = time.time()
+                    if now - last_check_time > 60:
+                        logger.warning("🚨 [探针] 发现 cookies.json 已被外部删除！立刻触发强制取钥重登...")
+                        last_check_time = now
+                        if auto_relogin(client_obj, force=True):
+                            notifier.send_message("✅ 察觉到外部调用需求，已成功重新获取并刷新 189 账号 Key！")
             time.sleep(0.5)
 
     threading.Thread(target=cookie_monitor, daemon=True).start()
@@ -2726,7 +2733,6 @@ def main_control_loop(client_obj):
                                 notifier.send_message(f"❌ 广场拉取异常: {e}")
                                 err_str = str(e).upper()
                                 if "INVALIDSESSIONKEY" in err_str or "CHECK IP ERROR" in err_str or "UNKNOWN_ERROR" in err_str or "UNKNOWN" in err_str:
-                                    if os.path.exists(COOKIES_FILE): os.remove(COOKIES_FILE)
                                     auto_relogin(client_obj, force=True)
                                     notifier.send_message("✅ 引擎已重新握手自愈，请重发指令！")
                             continue
@@ -2842,7 +2848,6 @@ def main_control_loop(client_obj):
                                 notifier.send_message(f"❌ 搜索拉取异常: {e}")
                                 err_str = str(e).upper()
                                 if "INVALIDSESSIONKEY" in err_str or "CHECK IP ERROR" in err_str or "UNKNOWN_ERROR" in err_str or "UNKNOWN" in err_str:
-                                    if os.path.exists(COOKIES_FILE): os.remove(COOKIES_FILE)
                                     auto_relogin(client_obj, force=True)
                                     notifier.send_message("✅ 引擎已重新握手自愈，请重发指令！")
                             continue
@@ -2916,7 +2921,6 @@ def main_control_loop(client_obj):
                                 notifier.send_message(f"❌ 联合查水表异常: {e}")
                                 err_str = str(e).upper()
                                 if "INVALIDSESSIONKEY" in err_str or "CHECK IP ERROR" in err_str or "UNKNOWN_ERROR" in err_str or "UNKNOWN" in err_str:
-                                    if os.path.exists(COOKIES_FILE): os.remove(COOKIES_FILE)
                                     auto_relogin(client_obj, force=True)
                                     notifier.send_message("✅ 引擎已重新握手自愈，请重发指令！")
                             continue
@@ -3454,7 +3458,6 @@ def main_control_loop(client_obj):
                                     err_str = str(e).upper()
                                     if "INVALIDSESSIONKEY" in err_str or "CHECK IP ERROR" in err_str or "UNKNOWN_ERROR" in err_str or "UNKNOWN" in err_str:
                                         notifier.send_message(f"⚠️ 检测到 IP 漂移！正在自愈...")
-                                        if os.path.exists(COOKIES_FILE): os.remove(COOKIES_FILE)
                                         auto_relogin(client_obj, force=True)
                                         notifier.send_message("✅ IP 漂移已修复！请重发指令。")
                                     else:
@@ -3692,7 +3695,6 @@ def main_control_loop(client_obj):
                                         err_str = str(e).upper()
                                         if "INVALIDSESSIONKEY" in err_str or "CHECK IP ERROR" in err_str or "UNKNOWN_ERROR" in err_str or "UNKNOWN" in err_str:
                                             notifier.send_message(f"⚠️ 探测到 IP 漂移！正在自愈...")
-                                            if os.path.exists(COOKIES_FILE): os.remove(COOKIES_FILE)
                                             auto_relogin(client_obj, force=True)
                                             notifier.send_message("✅ 自愈完成，请重发指令。")
                                         else:
@@ -3728,7 +3730,6 @@ def main_control_loop(client_obj):
                                     err_str = str(e).upper()
                                     if "INVALIDSESSIONKEY" in err_str or "CHECK IP ERROR" in err_str or "UNKNOWN_ERROR" in err_str or "UNKNOWN" in err_str:        
                                         notifier.send_message(f"⚠️ 建档探测到 IP 漂移！正在自愈...")
-                                        if os.path.exists(COOKIES_FILE): os.remove(COOKIES_FILE)
                                         auto_relogin(client_obj, force=True)
                                         notifier.send_message("✅ 自愈完成，请重发指令。")
                                     else:
