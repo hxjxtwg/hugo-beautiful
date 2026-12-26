@@ -189,9 +189,11 @@ API = "http://127.0.0.1:9090"
 SECRET = "xxsky1127"
 TOP_GROUP = "🔯 电报选择"
 CHILD_SCHEDULE_GROUP = "⏰ 定时切换池"
+DAY_POOL = "白天电报池"
+NIGHT_POOL = "晚间电报池"
 PRESETS = {
-    "day": "白天电报池",
-    "night": "晚间电报池",
+    "day": DAY_POOL,
+    "night": NIGHT_POOL,
 }
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -202,6 +204,10 @@ HEADERS = {
 
 def ts():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def expected_pool():
+    hour = datetime.datetime.now().hour
+    return DAY_POOL if 6 <= hour < 20 else NIGHT_POOL
 
 def req(method, path, data=None):
     body = json.dumps(data).encode("utf-8") if data is not None else None
@@ -228,13 +234,25 @@ def main():
         return
 
     arg = sys.argv[1] if len(sys.argv) > 1 else "sync"
+    switched = False
+
     if arg != "sync":
         target_pool = PRESETS.get(arg, arg)
         target_group = CHILD_SCHEDULE_GROUP if CHILD_SCHEDULE_GROUP in proxies else TOP_GROUP
         encoded = urllib.parse.quote(target_group, safe="")
         req("PUT", f"/proxies/{encoded}", {"name": target_pool})
         print(f"[{ts()}] 🔄 已将 [{target_group}] 切换为: {target_pool}")
+        switched = True
         proxies = req("GET", "/proxies").get("proxies", {})
+    elif CHILD_SCHEDULE_GROUP in proxies:
+        want = expected_pool()
+        cur_pool = proxies[CHILD_SCHEDULE_GROUP].get("now")
+        if cur_pool != want:
+            encoded = urllib.parse.quote(CHILD_SCHEDULE_GROUP, safe="")
+            req("PUT", f"/proxies/{encoded}", {"name": want})
+            print(f"[{ts()}] ⏰ 巡检自纠偏：[{CHILD_SCHEDULE_GROUP}] 从 {cur_pool} 切回 {want}")
+            switched = True
+            proxies = req("GET", "/proxies").get("proxies", {})
 
     target_node = resolve_leaf_node(proxies, TOP_GROUP)
     conns = req("GET", "/connections").get("connections") or []
@@ -250,8 +268,7 @@ def main():
                 except Exception:
                     pass
 
-    # 定时切换、有实际踢断连接、或手动在终端运行时才打印，避免日志无限膨胀
-    if arg != "sync" or closed > 0 or sys.stdout.isatty():
+    if switched or closed > 0 or sys.stdout.isatty():
         print(f"[{ts()}] ✅ TG 当前目标节点: {target_node} | 精准断开旧 TG 长连接: {closed} 条")
 
 if __name__ == "__main__":
@@ -356,7 +373,10 @@ EOF
 PY_BIN=$(command -v python3)
 BASH_BIN=$(command -v bash)
 cat << EOF | crontab -
-30 5 * * 0 $BASH_BIN $HOME/.config/mihomo/upsub.sh >> $HOME/.config/mihomo/upsub.log 2>&1
+PATH=$PATH
+HOME=$HOME
+LANG=en_US.UTF-8
+30 5 * * 1 $BASH_BIN $HOME/.config/mihomo/upsub.sh >> $HOME/.config/mihomo/upsub.log 2>&1
 0 6 * * * $PY_BIN $HOME/.config/mihomo/tg_switch.py day >> $HOME/.config/mihomo/tg_switch.log 2>&1
 0 20 * * * $PY_BIN $HOME/.config/mihomo/tg_switch.py night >> $HOME/.config/mihomo/tg_switch.log 2>&1
 */2 * * * * $PY_BIN $HOME/.config/mihomo/tg_switch.py sync >> $HOME/.config/mihomo/tg_switch.log 2>&1
