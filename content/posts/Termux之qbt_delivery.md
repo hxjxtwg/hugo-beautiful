@@ -45,6 +45,7 @@ import hmac
 import math
 import uuid
 import threading
+import traceback
 import socket
 
 # 强制 IPv4，避免优先走 IPv6 连接天翼上传节点出现静默卡死
@@ -66,16 +67,16 @@ from concurrent.futures import ThreadPoolExecutor
 # ⚙️ 核心网关与路径映射配置 (📱 手机 Termux 完全体版)
 # =================================================================
 OLIST_URL = "http://127.0.0.1:5244"
-OLIST_TOKEN = "openlist-143ed2f6-2c06-493b-8d80-8a8635e961f1RoiLWps29GzW7HgsoabUTbFxXPQOU6yLJegmOSSYYTpo9blJfOCWHEs7PagUNyFP"
+OLIST_TOKEN = "openlist-a87614da-32dd-4b80-9150-6447de823da8f33x53ymkrx0aPKG0HUcsFHmjFRYTKFhSADLRhoQLkXa7ogaiByhWRNEXCjpblp9"
 
 FALLBACK_MOUNTS = [
     "/f173/189cas",
-    "/135/189cas",
-    "/177/189cas"
+    "/173/189cas",
+    "/135/189cas"
 ]
 
 OLIST_139_URL = "http://127.0.0.1:5255"
-OLIST_139_TOKEN = "openlist-61cf4ec0-9597-4c64-8cb2-21370d6d8584xInQYVvb0IaH4tIDe12R0AsHavCBSfBRuGHLNKLD64uYt1TxIPKvPy1NF3otDFsA"
+OLIST_139_TOKEN = "openlist-f5178f57-0d47-4d4a-8031-81fdd386cdc0FRIGOBWFTT8aGBl37PJAgdbhVXpxnvI4O2bnsTvR3cL09O5h6cRqgeJhDo48kYQt"
 
 STAGING_BASE_DIR = "/storage/emulated/0/Download/189cas"
 MOBILE_MOUNT_ROOT = "/139/139cas"
@@ -86,7 +87,7 @@ MOBILE_STAGING_BASE_DIR = "/storage/emulated/0/Download/139cas"
 # =================================================================
 YUN139_PHONE = ""             # 139 手机号
 YUN139_MAIL_COOKIE = ""       # 139 邮箱 Cookie (包含 Os_SSo_Sid 和 RMKEY，本地自动缓存Token，失效自动重换)
-YUN139_TOKEN = "cGM6MTczMDczNzM3MDA6dXlGS0l1bHF8MXxSQ1N8MTc5ODcxMjc2NjUwM3xRblRVZ2FpQmxxVURBcl8xeGhkdDRTYmpQRkluTmpjWnEuekxBNkFFUDVldEVFa0pzREh0VmQ2dG5QSjFuWHRrVnBHZ2xiVWcyT3JXY2l4U2dwZ0FHVDVpTlpyT3hFZGhwWmNXOU1tWVhsOWEzOVhPcEk1MHFYd1FfUTdteHhXVkxTOUFxVG96STNPUmNDZEFYWkFkeUtndXNsTVd1MTIudlhROFJiVUNRcnMt"             # 可选：手动 Base64 Token (留空即可，优先使用上方 Cookie 自动换取)
+YUN139_TOKEN = ""             # 留空即可，默认自动从主服 casplay /api/internal/upload_config 拉取并统一续期
 YUN139_TEMP_FOLDER_ID = ""    # 可选：139 临时上传目录 ID (留空默认根目录，传完自动删除不占空间)
 YUN139_CAS_FOLDER_ID = "FrlgXmTNbFU39fNw6V7NPSbWwhdmpWzLN"     # 可选：139 云端 CAS 归档根目录 ID (如 /139cas 的目录ID；填入后 .cas 原生直传，彻底脱离 5255)
 YUN139_UPLOAD_THREADS = 1     # 保持 1 线程顺序上传 (匹配 parallelUpload=False，最稳)
@@ -97,17 +98,18 @@ YUN139_UPLOAD_THREADS = 1     # 保持 1 线程顺序上传 (匹配 parallelUplo
 UPLOAD_189_MODE = "native"            # 兜底默认值: "native" (原生直传) / "openlist" (5244中转)
 UPLOAD_189_FALLBACK_OPENLIST = True   # 189 原生全部失败时是否自动回退 OpenList 5244
 UPLOAD_189_THREADS = 4                # 189 原生并发分片线程数 (主服务器有配置时以主服务器为准)
-SLOT_189_PRIORITY = [1, 2, 3, 4]      # 👈 本机 189 账号主次顺序！(不同机器请填不同顺序，如B机 [2, 3, 4, 1])
+SLOT_189_PRIORITY = [4, 1, 2, 3]      # 👈 本机 189 账号主次顺序！(不同机器请填不同顺序，如B机 [2, 3, 4, 1])
 
 # 🟠 139 上传模式兜底默认值 (连上主服务器时以主服务器 /admin 后台为准)
 UPLOAD_139_MODE = "native"            # "native" (原生直传) / "openlist" (5255中转)
 UPLOAD_139_FALLBACK_OPENLIST = True   # 139 原生失败时是否自动回退 OpenList 5255
+SLOT_139_PRIORITY = [1, 2]                # 👈 本机 139 双号主次顺序：留空跟随主服策略；多机分流可填 [1, 2] 或 [2, 1]
 
 # =================================================================
 # 🔔 基础通知与推送网关
 # =================================================================
-STEWARD_BASE_URL = "http://192.168.2.199:5000" 
-RELAY_BASE_URL = "http://192.168.2.199:5555" 
+STEWARD_BASE_URL = "http://127.0.0.1:5000" 
+RELAY_BASE_URL = "http://127.0.0.1:5555" 
 TMDB_API_KEY = "9c88e18e43543c8ff195c631aaa0d2fa"
 
 TG_SETTINGS_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_settings.json")
@@ -236,6 +238,26 @@ def _139_aes_ecb_decrypt(data, key):
     out = b"".join(_139_aes_block(data[i:i+16], rks, nr, decrypt=True) for i in range(0, len(data), 16))
     return out[:-out[-1]]
 
+class Direct139Error(Exception):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind  # 'local_io' | 'hash_mismatch' | 'auth' | 'quota' | 'network' | 'other'
+
+def _classify_139_error(err_msg):
+    s = str(err_msg or "")
+    low = s.lower()
+    if any(k in low for k in ("invalid argument", "errno 22", "permission denied", "errno 13", "input/output error", "errno 5", "no such file", "errno 2")):
+        return "local_io"
+    if any(k in low for k in ("hash", "sha256", "digest", "contenthash", "sizenotmatch", "size mismatch", "体积变化", "校验失败", "校验不匹配")):
+        return "hash_mismatch"
+    if any(k in low for k in ("05050006", "暂无权限", "鉴权", "http 401", "unauthorized", "auth_fail", "token", "cookie", "artifact", "登录", "未授权", "凭证", "过期", "失效")):
+        return "auth"
+    if any(k in low for k in ("空间不足", "容量", "quota", "overlimit", "流量超限", "no enough space", "space not enough")):
+        return "quota"
+    if any(k in low for k in ("timed out", "timeout", "connecterror", "readerror", "writeerror", "remoteprotocolerror", "connection reset", "broken pipe", "http 500", "http 502", "http 503", "http 504")):
+        return "network"
+    return "other"
+
 class Direct139Uploader:
     KEY1 = bytes.fromhex("73634235495062495331515373756c734e7253306c673d3d")
     KEY2 = bytes.fromhex("7150714477323633586746674c337538")
@@ -275,9 +297,169 @@ class Direct139Uploader:
     def __init__(self):
         self.token_cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".139_upload_token.json")
         self.folder_cache = {}
+        self._lock = threading.Lock()
+        self.quota_file = os.path.join(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"), "tmp", "139_native_quota.json")
+        self.steward_slots = {}
+        self.steward_strategy = "slot1"
+        self.steward_auth = ""
+        self.steward_slot = 0
+        self.steward_temp_folder_id = ""
+        self.steward_has_cookie = False
+
+    def _load_quota_state(self):
+        today = datetime.date.today().isoformat()
+        if os.path.exists(self.quota_file):
+            try:
+                with open(self.quota_file, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and d.get("date") == today:
+                    return set(int(x) for x in d.get("exhausted", []))
+            except Exception:
+                pass
+        return set()
+
+    def _mark_quota_exhausted(self, slot_num):
+        if not slot_num:
+            return
+        today = datetime.date.today().isoformat()
+        ex = self._load_quota_state()
+        ex.add(int(slot_num))
+        try:
+            os.makedirs(os.path.dirname(self.quota_file), exist_ok=True)
+            with open(self.quota_file, "w", encoding="utf-8") as f:
+                json.dump({"date": today, "exhausted": sorted(ex)}, f)
+        except Exception:
+            pass
+
+    def set_steward_slots(self, slots_list, strategy="slot1"):
+        st = str(strategy or "slot1").strip().lower()
+        self.steward_strategy = st if st in ("slot1", "slot2") else "slot1"
+        fresh = {}
+        for item in (slots_list or []):
+            try:
+                s_num = int(item.get("slot") or 0)
+            except Exception:
+                s_num = 0
+            if s_num in (1, 2):
+                fresh[s_num] = {
+                    "slot": s_num,
+                    "auth": str(item.get("auth") or "").strip(),
+                    "temp_folder_id": str(item.get("temp_folder_id") or "").strip(),
+                    "cas_folder_id": str(item.get("cas_folder_id") or "").strip(),
+                    "has_cookie": bool(item.get("has_cookie", False)),
+                    "has_auth": bool(item.get("has_auth", True))
+                }
+        if fresh:
+            with self._lock:
+                self.steward_slots = fresh
+
+    def set_steward_auth(self, auth, slot=0, temp_folder_id="", has_cookie=False):
+        if auth and str(auth).strip():
+            self.steward_auth = str(auth).strip()
+        if slot:
+            try:
+                self.steward_slot = int(slot)
+            except Exception:
+                pass
+        if temp_folder_id is not None:
+            self.steward_temp_folder_id = str(temp_folder_id).strip()
+        self.steward_has_cookie = bool(has_cookie)
+
+    def get_ordered_slot_nums(self):
+        with self._lock:
+            avail = sorted(self.steward_slots.keys())
+        if not avail:
+            return []
+        if SLOT_139_PRIORITY:
+            ordered = [int(s) for s in SLOT_139_PRIORITY if int(s) in avail]
+        else:
+            base = [2, 1] if self.steward_strategy == "slot2" else [1, 2]
+            ordered = [s for s in base if s in avail]
+        for s in avail:
+            if s not in ordered:
+                ordered.append(s)
+        return ordered
+
+    def get_temp_folder_id_for_slot(self, slot_num=None):
+        if slot_num in self.steward_slots:
+            tfd = (self.steward_slots[slot_num].get("temp_folder_id") or "").strip()
+            if tfd:
+                return tfd
+            if slot_num == 1:
+                return YUN139_TEMP_FOLDER_ID.strip() or "/"
+            return "/"
+        return YUN139_TEMP_FOLDER_ID.strip() or self.steward_temp_folder_id or "/"
+
+    def get_cas_folder_id_for_slot(self, slot_num=None):
+        if slot_num in self.steward_slots:
+            cfd = (self.steward_slots[slot_num].get("cas_folder_id") or "").strip()
+            if cfd:
+                return cfd
+            if slot_num == 1:
+                return YUN139_CAS_FOLDER_ID.strip()
+            return ""
+        return YUN139_CAS_FOLDER_ID.strip()
+
+    def _is_token_valid(self, auth_str, min_left_sec=120):
+        try:
+            decoded = base64.b64decode(auth_str.strip()).decode("utf-8", "replace")
+            exp = int(decoded.split(":")[2].split("|")[3]) // 1000
+            return (exp - time.time()) > min_left_sec
+        except Exception:
+            return True
+
+    def _refresh_from_steward(self, slot_num=None):
+        req_slot = int(slot_num) if slot_num in (1, 2) else int(self.steward_slot or 0)
+        try:
+            with httpx.Client(timeout=25.0, trust_env=False, proxy=None) as c:
+                r = c.post(
+                    f"{STEWARD_BASE_URL}/api/internal/refresh_139",
+                    json={"slot": req_slot}
+                )
+                if r.status_code == 200:
+                    d = r.json()
+                    if d.get("code") == 200 and d.get("auth"):
+                        new_auth = str(d.get("auth")).strip()
+                        new_slot = int(d.get("slot") or req_slot or 0)
+                        new_tfd = str(d.get("temp_folder_id") or "").strip()
+                        new_cfd = str(d.get("cas_folder_id") or "").strip()
+                        has_ck = bool(d.get("has_cookie", self.steward_has_cookie))
+                        if new_slot in (1, 2):
+                            with self._lock:
+                                cur = self.steward_slots.get(new_slot, {"slot": new_slot})
+                                cur["auth"] = new_auth
+                                if new_tfd:
+                                    cur["temp_folder_id"] = new_tfd
+                                if new_cfd:
+                                    cur["cas_folder_id"] = new_cfd
+                                cur["has_cookie"] = has_ck
+                                cur["has_auth"] = True
+                                self.steward_slots[new_slot] = cur
+                        if slot_num is None or new_slot == self.steward_slot or not self.steward_auth:
+                            self.set_steward_auth(new_auth, new_slot, new_tfd or self.steward_temp_folder_id, has_ck)
+                        _update_steward_cache_139(new_auth, new_slot, new_tfd, new_cfd)
+                        return new_auth
+        except Exception:
+            pass
+        return ""
+
+    def ensure_auth_for_slot(self, slot_num=None, force_refresh=False):
+        if slot_num is None or slot_num not in self.steward_slots:
+            return self.ensure_auth(force_refresh=force_refresh)
+        with self._lock:
+            slot_obj = dict(self.steward_slots.get(slot_num) or {})
+        cur_auth = (slot_obj.get("auth") or "").strip()
+        if not force_refresh and cur_auth and self._is_token_valid(cur_auth, min_left_sec=120):
+            return cur_auth
+        refreshed = self._refresh_from_steward(slot_num=slot_num)
+        if refreshed:
+            return refreshed
+        if not force_refresh and cur_auth:
+            return cur_auth
+        raise Exception(f"139 卡槽{slot_num}凭证不可用且主服刷新失败")
 
     def is_configured(self):
-        return bool(YUN139_TOKEN.strip() or (YUN139_PHONE.strip() and YUN139_MAIL_COOKIE.strip()))
+        return bool(self.steward_slots or self.steward_auth.strip() or YUN139_TOKEN.strip() or (YUN139_PHONE.strip() and YUN139_MAIL_COOKIE.strip()))
 
     def _md5(self, s): return hashlib.md5(s.encode()).hexdigest()
     def _sha1_hex(self, s): return hashlib.sha1(s.encode()).hexdigest()
@@ -368,21 +550,53 @@ class Direct139Uploader:
             return auth
 
     def ensure_auth(self, force_refresh=False):
+        if force_refresh:
+            refreshed = self._refresh_from_steward()
+            if refreshed:
+                return refreshed
+            if YUN139_PHONE.strip() and YUN139_MAIL_COOKIE.strip():
+                return self._login_with_cookie()
+            if self.steward_auth.strip():
+                return self.steward_auth.strip()
+            if YUN139_TOKEN.strip():
+                return YUN139_TOKEN.strip()
+            raise Exception("139 凭证刷新失败：主服与本机均未配置可用 Cookie")
+
+        # 1. 优先使用主服 casplay 统一分发的 139 凭证（过期时自动请求主服续期）
+        if self.steward_auth.strip():
+            if self._is_token_valid(self.steward_auth, min_left_sec=120):
+                return self.steward_auth.strip()
+            refreshed = self._refresh_from_steward()
+            if refreshed:
+                return refreshed
+
+        # 2. 次选本机手动配置的 YUN139_TOKEN
         if YUN139_TOKEN.strip():
-            return YUN139_TOKEN.strip()
-        if not force_refresh and os.path.exists(self.token_cache_file):
+            if self._is_token_valid(YUN139_TOKEN, min_left_sec=120) or not (YUN139_PHONE.strip() and YUN139_MAIL_COOKIE.strip()):
+                return YUN139_TOKEN.strip()
+
+        # 3. 次选本机缓存文件
+        if os.path.exists(self.token_cache_file):
             try:
                 with open(self.token_cache_file, "r", encoding="utf-8") as f:
                     d = json.load(f)
-                auth = d.get("auth", "")
-                if auth:
-                    decoded = base64.b64decode(auth).decode()
-                    exp = int(decoded.split(":")[2].split("|")[3]) // 1000
-                    if exp - time.time() > 600:
-                        return auth
-            except:
+                auth = (d.get("auth") or "").strip()
+                if auth and self._is_token_valid(auth, min_left_sec=600):
+                    return auth
+            except Exception:
                 pass
-        return self._login_with_cookie()
+
+        # 4. 本机 Cookie 登录，或兜底向主服拉取一次
+        if YUN139_PHONE.strip() and YUN139_MAIL_COOKIE.strip():
+            return self._login_with_cookie()
+        refreshed = self._refresh_from_steward()
+        if refreshed:
+            return refreshed
+        if self.steward_auth.strip():
+            return self.steward_auth.strip()
+        if YUN139_TOKEN.strip():
+            return YUN139_TOKEN.strip()
+        raise Exception("未配置 139 原生凭证（主服未分发且本机未填写 Cookie/Token）")
 
     def cloud_request(self, url, body_obj, auth, extra_headers=None, timeout=30.0, use_pc_headers=False):
         body = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False)
@@ -442,32 +656,48 @@ class Direct139Uploader:
         except:
             pass
 
-    def upload_and_get_cas(self, video_path, video_name, junk_data=b""):
+    def upload_and_get_cas(self, video_path, video_name, junk_data=b"", pre_sha256=None, pre_raw_size=None, slot_num=None):
         """返回 (is_rapid, sha256_hex, target_total_bytes, cas_b64_bytes)"""
-        raw_size = os.path.getsize(video_path)
+        try:
+            raw_size = os.path.getsize(video_path)
+        except OSError as io_e:
+            raise Direct139Error("local_io", f"本地视频无法访问({video_path}): {io_e}")
+        if pre_raw_size is not None and raw_size != pre_raw_size:
+            raise Direct139Error("hash_mismatch", f"上传前检测到本地文件体积变化 ({raw_size} != {pre_raw_size})，需重算SHA256")
         target_total_bytes = raw_size + len(junk_data)
 
-        # 1. 计算最终文件 SHA256（若洗码则包含末尾随机字节）
-        h_sha = hashlib.sha256()
-        with open(video_path, "rb") as f:
-            while True:
-                buf = f.read(4 * 1024 * 1024)
-                if not buf:
-                    break
-                h_sha.update(buf)
-        if junk_data:
-            h_sha.update(junk_data)
-        sha256_hex = h_sha.hexdigest().lower()
+        # 1. 计算最终文件 SHA256（若洗码则包含末尾随机字节；本地读盘异常立即标记 local_io）
+        if pre_sha256:
+            sha256_hex = pre_sha256.lower()
+        else:
+            h_sha = hashlib.sha256()
+            try:
+                with open(video_path, "rb") as f:
+                    while True:
+                        buf = f.read(4 * 1024 * 1024)
+                        if not buf:
+                            break
+                        h_sha.update(buf)
+            except OSError as io_e:
+                raise Direct139Error("local_io", f"计算139 SHA256读取失败({video_path}): {io_e}")
+            if junk_data:
+                h_sha.update(junk_data)
+            sha256_hex = h_sha.hexdigest().lower()
 
-        # 2. 鉴权 + 路由（缓存失效时自动重登）
-        auth = self.ensure_auth(force_refresh=False)
+        # 2. 鉴权 + 路由（缓存失效时自动向主服刷新指定卡槽）
         try:
-            host = self.get_personal_host(auth)
-        except Exception:
-            auth = self.ensure_auth(force_refresh=True)
-            host = self.get_personal_host(auth)
+            auth = self.ensure_auth_for_slot(slot_num, force_refresh=False)
+            try:
+                host = self.get_personal_host(auth)
+            except Exception:
+                auth = self.ensure_auth_for_slot(slot_num, force_refresh=True)
+                host = self.get_personal_host(auth)
+        except Direct139Error:
+            raise
+        except Exception as ae:
+            raise Direct139Error(_classify_139_error(ae) if _classify_139_error(ae) != "other" else "auth", f"139 鉴权/路由失败: {ae}")
 
-        parent_id = YUN139_TEMP_FOLDER_ID.strip() or "/"
+        parent_id = self.get_temp_folder_id_for_slot(slot_num)
         part_size, part_infos_req = self.make_part_infos(target_total_bytes)
         create_body = {
             "contentHash": sha256_hex,
@@ -481,7 +711,22 @@ class Direct139Uploader:
             "type": "file",
             "fileRenameMode": "auto_rename",
         }
-        resp = self.cloud_request(host + "/file/create", create_body, auth, use_pc_headers=True)
+        try:
+            resp = self.cloud_request(host + "/file/create", create_body, auth, use_pc_headers=True)
+        except Direct139Error:
+            raise
+        except Exception as ce:
+            if _classify_139_error(ce) == "auth":
+                try:
+                    auth = self.ensure_auth_for_slot(slot_num, force_refresh=True)
+                    host = self.get_personal_host(auth)
+                    resp = self.cloud_request(host + "/file/create", create_body, auth, use_pc_headers=True)
+                except Direct139Error:
+                    raise
+                except Exception as ce2:
+                    raise Direct139Error(_classify_139_error(ce2), f"139 /file/create 失败: {ce2}")
+            else:
+                raise Direct139Error(_classify_139_error(ce), f"139 /file/create 失败: {ce}")
         data = resp.get("data") or {}
         fid = data.get("fileId", "")
         upload_id = data.get("uploadId", "")
@@ -493,7 +738,7 @@ class Direct139Uploader:
         else:
             resp_parts = data.get("partInfos") or []
             if not resp_parts or not upload_id:
-                raise Exception(f"139 创建分片上传任务失败: {data}")
+                raise Direct139Error(_classify_139_error(data), f"139 创建分片上传任务失败: {data}")
 
             def _upload_one_part(p_info):
                 p_num = int(p_info["partNumber"])
@@ -504,9 +749,12 @@ class Direct139Uploader:
                 # 读取当前分片字节（支持末尾虚拟拼接 junk_data，不改动本地做种文件）
                 if offset < raw_size:
                     read_from_file = min(expected_len, raw_size - offset)
-                    with open(video_path, "rb") as fp:
-                        fp.seek(offset)
-                        chunk_bytes = fp.read(read_from_file)
+                    try:
+                        with open(video_path, "rb") as fp:
+                            fp.seek(offset)
+                            chunk_bytes = fp.read(read_from_file)
+                    except OSError as io_e:
+                        raise Direct139Error("local_io", f"分片#{p_num}本地视频读取失败({video_path}): {io_e}")
                     if read_from_file < expected_len and junk_data:
                         chunk_bytes += junk_data[:expected_len - read_from_file]
                 else:
@@ -531,7 +779,7 @@ class Direct139Uploader:
                     except Exception as pe:
                         last_err = str(pe)
                     time.sleep(2)
-                raise Exception(f"分片 #{p_num} 上传失败: {last_err}")
+                raise Direct139Error(_classify_139_error(last_err or "timeout"), f"分片 #{p_num} 上传失败: {last_err}")
 
             max_workers = max(1, min(int(YUN139_UPLOAD_THREADS), len(resp_parts)))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -539,12 +787,17 @@ class Direct139Uploader:
                 for fut in futs:
                     fut.result()
 
-            self.cloud_request(host + "/file/complete", {
-                "contentHash": sha256_hex,
-                "contentHashAlgorithm": "SHA256",
-                "fileId": str(fid),
-                "uploadId": str(upload_id),
-            }, auth, use_pc_headers=True)
+            try:
+                self.cloud_request(host + "/file/complete", {
+                    "contentHash": sha256_hex,
+                    "contentHashAlgorithm": "SHA256",
+                    "fileId": str(fid),
+                    "uploadId": str(upload_id),
+                }, auth, use_pc_headers=True)
+            except Direct139Error:
+                raise
+            except Exception as cm_e:
+                raise Direct139Error(_classify_139_error(cm_e), f"139 /file/complete 失败: {cm_e}")
 
             # 上传入库完成后立即删除云端临时视频，不占网盘空间
             self._delete_temp_file(fid, auth)
@@ -578,11 +831,12 @@ class Direct139Uploader:
                 break
         return ""
 
-    def ensure_folder_path(self, auth, host, root_folder_id, rel_sub_dir):
+    def ensure_folder_path(self, auth, host, root_folder_id, rel_sub_dir, slot_num=0):
         cur_parent = str(root_folder_id).strip() or "/"
         parts = [p.strip() for p in str(rel_sub_dir or "").replace("\\", "/").split("/") if p.strip()]
+        s_key = int(slot_num or 0)
         for seg in parts:
-            ck = (cur_parent, seg)
+            ck = (s_key, cur_parent, seg)
             if ck in self.folder_cache:
                 cur_parent = self.folder_cache[ck]
                 continue
@@ -604,16 +858,16 @@ class Direct139Uploader:
             cur_parent = fid
         return cur_parent
 
-    def upload_small_bytes(self, root_folder_id, rel_sub_dir, file_name, data_bytes):
+    def upload_small_bytes(self, root_folder_id, rel_sub_dir, file_name, data_bytes, slot_num=None):
         """原生直传小文件（如 .cas）到 139 云端指定目录，不删除，彻底脱离 OpenList 5255"""
-        auth = self.ensure_auth(force_refresh=False)
+        auth = self.ensure_auth_for_slot(slot_num, force_refresh=False)
         try:
             host = self.get_personal_host(auth)
         except Exception:
-            auth = self.ensure_auth(force_refresh=True)
+            auth = self.ensure_auth_for_slot(slot_num, force_refresh=True)
             host = self.get_personal_host(auth)
 
-        target_dir_id = self.ensure_folder_path(auth, host, root_folder_id, rel_sub_dir)
+        target_dir_id = self.ensure_folder_path(auth, host, root_folder_id, rel_sub_dir, slot_num=slot_num)
         size = len(data_bytes)
         sha256_hex = hashlib.sha256(data_bytes).hexdigest().lower()
 
@@ -667,11 +921,15 @@ direct_139_uploader = Direct139Uploader()
 class Direct189Error(Exception):
     def __init__(self, kind, message):
         super().__init__(message)
-        self.kind = kind  # 'quota' | 's3' | 'auth' | 'ip_mismatch' | 'other'
+        self.kind = kind  # 'quota' | 's3' | 'auth' | 'ip_mismatch' | 'md5_mismatch' | 'local_io' | 'other'
 
 def _classify_189_error(err_msg):
     s = str(err_msg or "")
     low = s.lower()
+    if any(k in low for k in ("winerror 2", "errno 2", "no such file", "系统找不到指定的文件", "filenotfounderror", "permission denied", "errno 13", "errno 22", "invalid argument", "input/output error", "errno 5")):
+        return "local_io"
+    if any(k in low for k in ("slicemd5doesnotmatch", "filemd5doesnotmatch", "md5doesnotmatch", "baddigest", "invaliddigest", "filesizedoesnotmatch", "sizenotmatch")):
+        return "md5_mismatch"
     if any(k in low for k in ("userdayflowoverlimited", "dayflowover", "overlimited", "流量超限", "超出每日", "flow over")):
         return "quota"
     if "check ip error" in low or "cookiesip" in low:
@@ -691,6 +949,7 @@ class Direct189Uploader:
         self.https_preferred_hosts = set()  # 记住 80 端口超时的节点，后续分片直接走 HTTPS 免等待
         self.folder_cache = {}  # {(slot_num, parent_id, name): folder_id}
         self._lock = threading.Lock()
+        self._rsa_lock = threading.Lock()
         self.quota_file = os.path.join(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"), "tmp", "189_native_quota.json")
 
     def _load_quota_state(self):
@@ -747,23 +1006,27 @@ class Direct189Uploader:
 
     def get_rsa_key(self, channel, session_key, cookie):
         k = (channel, session_key)
-        cached = self.rsa_keys.get(k)
-        if cached and time.time() < cached.get("_exp", 0):
-            return cached
-        self.rsa_keys.pop(k, None)
-        url = f"https://cloud.189.cn/api/security/generateRsaKey.action?sessionKey={quote(session_key)}"
-        h = self._get_base_headers(channel, session_key, cookie)
-        if channel == "personal":
-            ts = str(int(time.time() * 1000))
-            sign = hashlib.md5(f"AppKey={self.APP_KEY}&Timestamp={ts}".encode("utf-8")).hexdigest().upper()
-            h.update({"Sign-Type": "1", "Signature": sign, "Timestamp": ts, "AppKey": self.APP_KEY, "SessionKey": session_key})
-        with httpx.Client(timeout=15.0, trust_env=False, proxy=None) as c:
-            res = c.get(url, headers=h).json()
-        if "pubKey" in res:
-            res["_exp"] = self._calc_rsa_exp(res)
-            self.rsa_keys[k] = res
-            return res
-        raise Direct189Error(_classify_189_error(res), f"获取{channel}公钥失败: {res}")
+        with self._rsa_lock:
+            cached = self.rsa_keys.get(k)
+            if cached and time.time() < cached.get("_exp", 0):
+                return cached
+            self.rsa_keys.pop(k, None)
+            url = f"https://cloud.189.cn/api/security/generateRsaKey.action?sessionKey={quote(session_key)}"
+            h = self._get_base_headers(channel, session_key, cookie)
+            if channel == "personal":
+                ts = str(int(time.time() * 1000))
+                sign = hashlib.md5(f"AppKey={self.APP_KEY}&Timestamp={ts}".encode("utf-8")).hexdigest().upper()
+                h.update({"Sign-Type": "1", "Signature": sign, "Timestamp": ts, "AppKey": self.APP_KEY, "SessionKey": session_key})
+            try:
+                with httpx.Client(timeout=15.0, trust_env=False, proxy=None) as c:
+                    res = c.get(url, headers=h).json()
+            except Exception as e:
+                raise Direct189Error(_classify_189_error(e), f"获取{channel}公钥网络异常: {e}")
+            if "pubKey" in res:
+                res["_exp"] = self._calc_rsa_exp(res)
+                self.rsa_keys[k] = res
+                return res
+            raise Direct189Error(_classify_189_error(res), f"获取{channel}公钥失败: {res}")
 
     def _build_request(self, channel, params, uri, req_id, session_key, cookie):
         try:
@@ -813,7 +1076,8 @@ class Direct189Uploader:
                 raise Direct189Error(_classify_189_error(e), f"请求 {uri} 网络异常: {e}")
 
             if rsa_try == 0 and "privatekey" in str(res).lower():
-                self.rsa_keys.pop((channel, session_key), None)
+                with self._rsa_lock:
+                    self.rsa_keys.pop((channel, session_key), None)
                 continue
             return res
         return res
@@ -865,7 +1129,12 @@ class Direct189Uploader:
 
         prefix = "/family" if channel == "family" else "/person"
         slice_size = get_dynamic_slice_size(target_total_bytes)
-        raw_size = os.path.getsize(video_path)
+        try:
+            raw_size = os.path.getsize(video_path)
+        except OSError as io_e:
+            raise Direct189Error("local_io", f"本地视频无法访问({video_path}): {io_e}")
+        if raw_size + len(junk_data) != target_total_bytes:
+            raise Direct189Error("md5_mismatch", f"上传前检测到本地文件体积变化 ({raw_size + len(junk_data)} != {target_total_bytes})，需重算MD5")
         req_id = str(uuid.uuid4())
 
         # 1. initMultiUpload
@@ -900,10 +1169,15 @@ class Direct189Uploader:
         if ck_res.get("data", {}).get("fileDataExists"):
             return True, ""
 
-        # 3. 多线程分片上传（每线程独立 Keep-Alive 连接 + 45s 单片超时 + 180s 无进度看门狗秒级熔断）
+        # 3. 多线程分片上传（256KB 流式分块写入 + 大片自动降并发 + 单片4次重试 + 活跃进度看门狗）
         num_parts = max(1, math.ceil(target_total_bytes / slice_size))
-        workers = max(1, min(int(max_threads), num_parts))
+        eff_threads = int(max_threads)
+        if slice_size >= 20 * 1024 * 1024:
+            # 超过 10GB 的大电影分片为 20MB/50MB，自动收敛到最多 2 线程，避免与多机/大包互抢上行触发写超时
+            eff_threads = min(eff_threads, 2)
+        workers = max(1, min(eff_threads, num_parts))
         pool_limits = httpx.Limits(max_connections=8, max_keepalive_connections=4)
+        io_timeout_sec = 60.0 if slice_size <= 10 * 1024 * 1024 else 90.0
 
         cancel_event = threading.Event()
         tls_state = threading.local()
@@ -911,16 +1185,27 @@ class Direct189Uploader:
         clients_lock = threading.Lock()
         progress_state = {"done": 0, "last_ts": time.time(), "last_log_ts": time.time()}
 
-        def _get_thread_clients():
+        def _get_thread_clients(reset_put=False):
             api_c = getattr(tls_state, "api_client", None)
             put_c = getattr(tls_state, "put_client", None)
             if api_c is None:
                 api_c = httpx.Client(timeout=20.0, limits=pool_limits, trust_env=False, proxy=None)
-                put_c = httpx.Client(timeout=httpx.Timeout(connect=8.0, read=45.0, write=45.0, pool=15.0), limits=pool_limits, trust_env=False, proxy=None)
                 tls_state.api_client = api_c
+                with clients_lock:
+                    created_clients.append(api_c)
+            if put_c is None or reset_put:
+                if put_c is not None:
+                    try:
+                        put_c.close()
+                    except Exception:
+                        pass
+                put_c = httpx.Client(
+                    timeout=httpx.Timeout(connect=10.0, read=io_timeout_sec, write=io_timeout_sec, pool=20.0),
+                    limits=pool_limits, trust_env=False, proxy=None
+                )
                 tls_state.put_client = put_c
                 with clients_lock:
-                    created_clients.extend([api_c, put_c])
+                    created_clients.append(put_c)
             return api_c, put_c
 
         def _upload_one_part(part_num):
@@ -931,9 +1216,13 @@ class Direct189Uploader:
             expected_len = min(slice_size, target_total_bytes - offset)
             if offset < raw_size:
                 read_from_file = min(expected_len, raw_size - offset)
-                with open(video_path, "rb") as fp:
-                    fp.seek(offset)
-                    chunk_bytes = fp.read(read_from_file)
+                try:
+                    with open(video_path, "rb") as fp:
+                        fp.seek(offset)
+                        chunk_bytes = fp.read(read_from_file)
+                except OSError as io_e:
+                    cancel_event.set()
+                    raise Direct189Error("local_io", f"本地视频读取失败({video_path}): {io_e}")
                 if read_from_file < expected_len and junk_data:
                     chunk_bytes += junk_data[:expected_len - read_from_file]
             else:
@@ -947,10 +1236,28 @@ class Direct189Uploader:
             if channel == "family":
                 url_p = {"familyId": fam_id, **url_p}
 
+            def _iter_part_stream():
+                view = memoryview(chunk_bytes)
+                blk = 262144  # 256KB 逐块流式写入，保留精确 Content-Length，杜绝大包单次 write 超时
+                sent_since_beat = 0
+                for pos in range(0, len(view), blk):
+                    if cancel_event.is_set():
+                        return
+                    piece = bytes(view[pos:pos + blk])
+                    yield piece
+                    sent_since_beat += len(piece)
+                    if sent_since_beat >= 2 * 1024 * 1024:
+                        sent_since_beat = 0
+                        with self._lock:
+                            progress_state["last_ts"] = time.time()
+
             last_err = None
-            for attempt in range(2):
+            for attempt in range(4):
                 if cancel_event.is_set():
                     return False
+                if attempt > 0:
+                    # 重试时重建当前线程的 PUT 连接，避免复用已拥塞/半开的旧 TLS 套接字
+                    api_client, put_client = _get_thread_clients(reset_put=True)
                 try:
                     u_res = self._api_get(channel, url_p, f"{prefix}/getMultiUploadUrls", req_id, sk, cookie, client=api_client)
                 except Exception:
@@ -999,11 +1306,11 @@ class Direct189Uploader:
                             if hk.lower() == "host" and put_h[hk].endswith(":80"):
                                 put_h[hk] = put_h[hk][:-3]
                     put_timeout = httpx.Timeout(
-                        connect=3.5 if (is_http and not is_https_upgrade and not prefer_https) else 8.0,
-                        read=45.0, write=45.0, pool=15.0
+                        connect=3.5 if (is_http and not is_https_upgrade and not prefer_https) else 10.0,
+                        read=io_timeout_sec, write=io_timeout_sec, pool=20.0
                     )
                     try:
-                        pr = put_client.put(target_u, content=chunk_bytes, headers=put_h, timeout=put_timeout)
+                        pr = put_client.put(target_u, content=_iter_part_stream(), headers=put_h, timeout=put_timeout)
                         if pr.status_code in (200, 201, 204):
                             if is_https_upgrade and host_name:
                                 with self._lock:
@@ -1028,7 +1335,7 @@ class Direct189Uploader:
                         break
                 if https_sig_rejected:
                     break
-                time.sleep(1)
+                time.sleep(min(2 * (attempt + 1), 6))
 
             cancel_event.set()
             raise Direct189Error(_classify_189_error(last_err or "S3ClientException"), f"分片#{part_num}上传失败: {last_err}")
@@ -1037,7 +1344,7 @@ class Direct189Uploader:
         try:
             futs = [pool.submit(_upload_one_part, pn) for pn in range(1, num_parts + 1)]
             pending = set(futs)
-            stall_limit = 180  # 超过 180 秒无任何分片完成即判定静默卡死并强制熔断
+            stall_limit = 240 if slice_size >= 20 * 1024 * 1024 else 180  # 长时间无流式发送进度即判定静默卡死并强制熔断
             while pending:
                 done_now = {f for f in pending if f.done()}
                 if done_now:
@@ -1056,22 +1363,38 @@ class Direct189Uploader:
         else:
             pool.shutdown(wait=True)
         finally:
-            for c_obj in created_clients:
+            if cancel_event.is_set():
+                time.sleep(0.2)
+            with clients_lock:
+                clients_snapshot = list(created_clients)
+            for c_obj in clients_snapshot:
                 try:
                     c_obj.close()
                 except Exception:
                     pass
 
-        # 4. commitMultiUploadFile
+        # 4. commitMultiUploadFile（4K 大片服务端合并可能较慢，超时放宽至 90s；超时后用 checkTransSecond 复检防假失败重传）
         cm_p = {"uploadFileId": upload_file_id, "fileMd5": full_md5, "sliceMd5": slice_md5, "lazyCheck": "1", "opertype": "3"}
         if channel == "family":
             cm_p = {"familyId": fam_id, **cm_p}
-        cm_res = self._api_get(channel, cm_p, f"{prefix}/commitMultiUploadFile", req_id, sk, cookie, timeout=30.0)
-        file_obj = cm_res.get("file") or {}
-        fid = file_obj.get("userFileId") or file_obj.get("id") or ""
-        if not fid:
-            msg = str(cm_res.get("msg") or cm_res)
-            raise Direct189Error(_classify_189_error(msg), f"commitMultiUploadFile失败: {msg}")
+        fid = ""
+        try:
+            cm_res = self._api_get(channel, cm_p, f"{prefix}/commitMultiUploadFile", req_id, sk, cookie, timeout=90.0)
+            file_obj = cm_res.get("file") or {}
+            fid = file_obj.get("userFileId") or file_obj.get("id") or ""
+            if not fid:
+                msg = str(cm_res.get("msg") or cm_res)
+                raise Direct189Error(_classify_189_error(msg), f"commitMultiUploadFile失败: {msg}")
+        except Direct189Error as cm_err:
+            if cm_err.kind == "s3":
+                time.sleep(5)
+                try:
+                    verify_res = self._api_get(channel, ck_p, f"{prefix}/checkTransSecond", req_id, sk, cookie, timeout=20.0)
+                    if verify_res.get("data", {}).get("fileDataExists"):
+                        return False, ""
+                except Exception:
+                    pass
+            raise
 
         # 5. 传完立即删除临时实体文件并清空回收站，不占空间
         self._delete_temp_file(channel, fid, sk, cookie, fam_id)
@@ -1197,6 +1520,12 @@ def _save_steward_cache(cfg_data):
             "upload_189_threads": int(cfg_data.get("upload_189_threads", UPLOAD_189_THREADS)),
             "upload_139_mode": cfg_data.get("upload_139_mode", UPLOAD_139_MODE),
             "upload_139_fallback_openlist": bool(cfg_data.get("upload_139_fallback_openlist", UPLOAD_139_FALLBACK_OPENLIST)),
+            "yun139_strategy": cfg_data.get("yun139_strategy", "slot1"),
+            "yun139_accounts": cfg_data.get("yun139_accounts", []),
+            "yun139_auth": cfg_data.get("yun139_auth", ""),
+            "yun139_slot": int(cfg_data.get("yun139_slot", 0) or 0),
+            "yun139_temp_folder_id": cfg_data.get("yun139_temp_folder_id", ""),
+            "yun139_has_cookie": bool(cfg_data.get("yun139_has_cookie", False)),
             "accounts": cfg_data.get("accounts", []),
             "saved_at": int(time.time())
         }
@@ -1212,7 +1541,7 @@ def _load_steward_cache():
         try:
             with open(STEWARD_CACHE_FILE, "r", encoding="utf-8") as f:
                 d = json.load(f)
-            if isinstance(d, dict) and d.get("accounts"):
+            if isinstance(d, dict) and (d.get("accounts") or d.get("yun139_accounts")):
                 return d
         except Exception:
             pass
@@ -1233,6 +1562,41 @@ def _update_steward_cache_slot(slot_num, new_sk, new_cookie):
     if updated:
         _save_steward_cache(cached)
 
+def _update_steward_cache_139(new_auth, new_slot=0, new_temp_fd="", new_cas_fd=None):
+    cached = _load_steward_cache()
+    if not cached:
+        return
+    if new_slot in (1, 2):
+        y139_list = cached.get("yun139_accounts")
+        if not isinstance(y139_list, list):
+            y139_list = []
+        found = False
+        for item in y139_list:
+            if int(item.get("slot") or 0) == int(new_slot):
+                item["auth"] = new_auth
+                if new_temp_fd:
+                    item["temp_folder_id"] = str(new_temp_fd).strip()
+                if new_cas_fd is not None and str(new_cas_fd).strip():
+                    item["cas_folder_id"] = str(new_cas_fd).strip()
+                found = True
+                break
+        if not found:
+            y139_list.append({
+                "slot": int(new_slot),
+                "auth": new_auth,
+                "temp_folder_id": str(new_temp_fd or "").strip(),
+                "cas_folder_id": str(new_cas_fd or "").strip(),
+                "has_auth": True
+            })
+        cached["yun139_accounts"] = y139_list
+    if not cached.get("yun139_slot") or int(cached.get("yun139_slot") or 0) == int(new_slot or 0):
+        cached["yun139_auth"] = new_auth
+        if new_slot:
+            cached["yun139_slot"] = int(new_slot)
+        if new_temp_fd:
+            cached["yun139_temp_folder_id"] = str(new_temp_fd).strip()
+    _save_steward_cache(cached)
+
 async def fetch_steward_upload_config():
     """从主服务器内网拉取统一上传开关与 189 卡槽凭证（主服失联时自动回退本地缓存，支持完全脱离 OpenList 独立运行）"""
     defaults = {
@@ -1241,6 +1605,12 @@ async def fetch_steward_upload_config():
         "upload_189_threads": UPLOAD_189_THREADS,
         "upload_139_mode": UPLOAD_139_MODE,
         "upload_139_fallback_openlist": UPLOAD_139_FALLBACK_OPENLIST,
+        "yun139_strategy": "slot1",
+        "yun139_accounts": [],
+        "yun139_auth": "",
+        "yun139_slot": 0,
+        "yun139_temp_folder_id": "",
+        "yun139_has_cookie": False,
         "accounts": [],
         "_fetch_error": "",
         "_from_cache": False
@@ -1257,11 +1627,17 @@ async def fetch_steward_upload_config():
                         "upload_189_threads": int(d.get("upload_189_threads", UPLOAD_189_THREADS)),
                         "upload_139_mode": d.get("upload_139_mode", UPLOAD_139_MODE),
                         "upload_139_fallback_openlist": bool(d.get("upload_139_fallback_openlist", UPLOAD_139_FALLBACK_OPENLIST)),
+                        "yun139_strategy": str(d.get("yun139_strategy") or "slot1").strip().lower(),
+                        "yun139_accounts": d.get("yun139_accounts", []),
+                        "yun139_auth": str(d.get("yun139_auth") or "").strip(),
+                        "yun139_slot": int(d.get("yun139_slot") or 0),
+                        "yun139_temp_folder_id": str(d.get("yun139_temp_folder_id") or "").strip(),
+                        "yun139_has_cookie": bool(d.get("yun139_has_cookie", False)),
                         "accounts": d.get("accounts", []),
                         "_fetch_error": "",
                         "_from_cache": False
                     })
-                    if defaults["accounts"]:
+                    if defaults["accounts"] or defaults["yun139_accounts"]:
                         _save_steward_cache(defaults)
                     return defaults
                 else:
@@ -1280,6 +1656,12 @@ async def fetch_steward_upload_config():
             "upload_189_threads": int(cached.get("upload_189_threads", UPLOAD_189_THREADS)),
             "upload_139_mode": cached.get("upload_139_mode", UPLOAD_139_MODE),
             "upload_139_fallback_openlist": bool(cached.get("upload_139_fallback_openlist", UPLOAD_139_FALLBACK_OPENLIST)),
+            "yun139_strategy": str(cached.get("yun139_strategy") or "slot1").strip().lower(),
+            "yun139_accounts": cached.get("yun139_accounts", []),
+            "yun139_auth": str(cached.get("yun139_auth") or "").strip(),
+            "yun139_slot": int(cached.get("yun139_slot") or 0),
+            "yun139_temp_folder_id": str(cached.get("yun139_temp_folder_id") or "").strip(),
+            "yun139_has_cookie": bool(cached.get("yun139_has_cookie", False)),
             "accounts": cached.get("accounts", []),
             "_from_cache": True
         })
@@ -1384,9 +1766,9 @@ def get_mount_root():
     if os.path.exists(TG_SETTINGS_DB):
         try:
             with open(TG_SETTINGS_DB, "r", encoding="utf-8") as f:
-                return json.load(f).get("mount_root", "/173/189cas").rstrip("/")
+                return json.load(f).get("mount_root", "/135/189cas").rstrip("/")
         except: pass
-    return "/173/189cas"
+    return "/135/189cas"
 
 def is_in_idle_window(now_dt, start_hm, end_hm):
     now_m = now_dt.hour * 60 + now_dt.minute
@@ -1405,9 +1787,12 @@ def get_next_idle_start(now_dt, start_hm, end_hm):
     return target
 
 async def notify_steward_log(msg, level="INFO"):
-    print(f"[{level}] {msg}")
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        print(f"[{level}] {msg}", flush=True)
+    except Exception:
+        pass
+    try:
+        async with httpx.AsyncClient(timeout=2.0, trust_env=False, proxy=None) as client:
             await client.post(f"{STEWARD_BASE_URL}/api/remote_log", json={"level": level, "msg": msg})
     except Exception: pass
 
@@ -1416,7 +1801,7 @@ async def send_push_notification(title, content):
         try:
             url = "http://www.pushplus.plus/send"
             data = {"token": PUSHPLUS_TOKEN, "title": title, "content": content, "template": "html"}
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False, proxy=None) as client:
                 await client.post(url, json=data)
         except: pass
         
@@ -1436,7 +1821,7 @@ async def trigger_strm_sync(drive, folder_path):
     url = f"{RELAY_BASE_URL}/api/trigger_139"
     params = {"path": folder_path}
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False, proxy=None) as client:
             resp = await client.get(url, params=params)
             if resp.status_code == 200:
                 await notify_steward_log(f"🚀 [139后续触发] 成功通知接管目录: `{folder_path}`")
@@ -1445,11 +1830,33 @@ async def trigger_strm_sync(drive, folder_path):
     except Exception as e:
         await notify_steward_log(f"⚠️ [139后续触发失败]: {e}", level="WARNING")
 
+async def push_pool_to_steward(items):
+    """将带 `进池` 标签的 189 CAS 正文直接通过内网上报给主服 5000 统一排队入池（分机无需放 Key，不等 Syncthing）"""
+    url = f"{STEWARD_BASE_URL}/api/internal/pool_push"
+    payload = {"source": socket.gethostname(), "items": items}
+    try:
+        async with httpx.AsyncClient(timeout=90.0, trust_env=False, proxy=None) as client:
+            resp = await client.post(url, json=payload)
+            if resp.status_code == 200:
+                d = resp.json()
+                s = d.get("summary") or {}
+                if d.get("msg") and d.get("msg") != "OK":
+                    await notify_steward_log(f"⏭️ [片池上报] 主服提示: {d.get('msg')}")
+                else:
+                    await notify_steward_log(
+                        f"📡 [片池上报完成] 主服反馈 -> 入库:{s.get('accepted', 0)} 重复:{s.get('duplicated', 0)} "
+                        f"待认领:{s.get('staged', 0)} 失败:{s.get('failed', 0)} 跳过:{s.get('skipped_local', 0)}"
+                    )
+            else:
+                await notify_steward_log(f"⚠️ [片池上报异常] 主服返回 HTTP {resp.status_code}: {resp.text[:120]}", level="WARNING")
+    except Exception as e:
+        await notify_steward_log(f"⚠️ [片池上报失败] 连接主服 5000 异常: {e}", level="WARNING")
+
 async def trigger_189_local_script(folder_path):
     url = f"{RELAY_BASE_URL}/force_harvest"
     params = {"path": folder_path}
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False, proxy=None) as client:
             resp = await client.get(url, params=params)
             if resp.status_code == 200:
                 await notify_steward_log(f"🚀 [189后续触发] 成功通知接管目录: `{folder_path}`")
@@ -1467,6 +1874,151 @@ def extract_pure_episode(text, drama_anchor=None):
     m = re.search(r'第\s*(\d+)\s*[集话期更]', text)
     if m: return int(m.group(1))
     return None
+
+def _is_junk_bracket_tag(content):
+    c = str(content or "").strip()
+    if not c:
+        return True
+    if not re.search(r'[\u4e00-\u9fa5]', c):
+        return True
+    t = c
+    t = re.sub(r'第\s*[0-9一二三四五六七八九十百千\-~至到]+\s*[季集话期部更]', '', t)
+    t = re.sub(r'全\s*\d+\s*[季集话期部]?', '', t)
+    t = re.sub(r'更(?:新至?|至)\s*第?\s*\d+\s*[集话期]?', '', t)
+    t = re.sub(r'[\u4e00-\u9fa5A-Za-z0-9]{1,12}(?:字幕组|字幕社|压制组|制作组|官组|翻译组|汉化组|动漫组|影视组|资源网|剧集网|电影网)', '', t)
+    t = re.sub(r'人人影视|梦幻天堂|弯弯字幕|冰冰字幕|诸神字幕|澄空学园|华盟字幕|漫游字幕|喵萌奶茶屋|樱都字幕|幻樱字幕', '', t)
+    junk_cn_words = (
+        r'华语剧|欧美剧|国产剧|大陆剧|内地剧|港台剧|日韩剧|'
+        r'剧集|电影|动漫|国漫|日漫|番剧|综艺|纪录片|演唱会|短剧|'
+        r'美剧|英剧|日剧|韩剧|港剧|台剧|泰剧|动画|番外|特别篇|剧场版|'
+        r'更新中|已完结|连载中|更新|完结|连载|合集|全集|打包|整季|单集|'
+        r'首发|原创|自购|自压|自录|官种|禁转|限时|免费|热播|最新|高码|'
+        r'高清制作|高清|超清|蓝光|原盘|重制|修复|精校|精译|纯净版?|无水印|无台标|'
+        r'未删减版?|删减版?|导剪版?|导演剪辑版?|加长版?|典藏版?|收藏版?|重映版?|'
+        r'臻彩|杜比视界|杜比|全景声|高帧率|高帧|制作|出品|搬运|整理|分享|专属|'
+        r'国粤双语|国英双语|中英双字|中日双字|中韩双字|简繁中字|简繁字幕|官方中字|特效字幕|'
+        r'国语|粤语|台语|闽南语|英语|日语|韩语|法语|德语|俄语|泰语|外语|原声|原音|配音|'
+        r'双语|三语|多语|多音轨|国粤|国英|中英|中日|中韩|中字|字幕|简繁|简体|繁体|双字|'
+        r'内封|内嵌|外挂|硬字幕?|软字幕?|特效|官方|官译|简中|繁中'
+    )
+    t = re.sub(junk_cn_words, '', t)
+    return not bool(re.search(r'[\u4e00-\u9fa5]', t))
+
+_NON_GROUP_DASH_SUFFIXES = {
+    "dl", "rip", "ray", "bit", "plus", "hd", "audio", "tv",
+    "atmos", "dv", "dovi", "hdr", "hdr10", "sdr", "hq", "iq",
+    "hevc", "avc", "av1", "h264", "h265", "x264", "x265",
+    "1080p", "2160p", "720p", "480p", "4k", "8k", "aac", "ddp", "dts", "flac", "ac3"
+}
+
+def sanitize_upload_filename(raw_name, is_movie=False, target_season=None, strip_group=False, custom_title="", force_rename=False):
+    """
+    仅清洗上传到云端与 .cas 的逻辑文件名（绝不修改本地 PT 做种原文件）：
+    1. 剥离单引号与开头无用标签括号（如 [国语]. / [中字]. / [官组].）；
+    2. 去掉中文剧名外层的方括号（如 [心诉].Sentencing... -> 心诉.Sentencing...）；
+    3. 季数与总集数混用自动纠偏（如 S07E255 -> S01E255），或按标签 `季=X` 强制修正季数；
+    4. 仅在命中 `去组` / `去制作组` 标签时，安全剥离末尾制作组（如 -ADWeb、-UBWEB、-CSWEB），不误伤 WEB-DL / Blu-Ray。
+    """
+    name = str(raw_name or "").replace("'", "").strip()
+    if not name:
+        return name
+
+    # 拆离后缀（兼容外挂字幕如 .chs.srt / .zh.ass）
+    stem, ext = os.path.splitext(name)
+    sub_lang_ext = ""
+    if ext.lower() in (".srt", ".ass", ".ssa", ".sup", ".vtt"):
+        m_sub_lang = re.search(r'(\.[A-Za-z0-9_\-]{2,12})$', stem)
+        if m_sub_lang and m_sub_lang.group(1).lstrip(".").lower() in (
+            "zh", "chs", "cht", "sc", "tc", "cn", "en", "eng", "jp", "jpn", "ko", "kor",
+            "zh-cn", "zh-tw", "zh-hans", "zh-hant", "chs&eng", "cht&eng", "bilingual", "forced", "default"
+        ):
+            sub_lang_ext = m_sub_lang.group(1)
+            stem = stem[:-len(sub_lang_ext)]
+
+    # 1 & 2. 从左到右处理开头括号：垃圾标签整段删除，中文剧名括号脱壳保留剧名
+    leading_bracket_pat = re.compile(r'^\s*(?:\[([^\]]*)\]|【([^】]*)】)\s*')
+    while True:
+        m_b = leading_bracket_pat.match(stem)
+        if not m_b:
+            break
+        inner = (m_b.group(1) if m_b.group(1) is not None else m_b.group(2)).strip()
+        rest = stem[m_b.end():]
+        if _is_junk_bracket_tag(inner):
+            stem = rest.lstrip('._- ')
+            continue
+        else:
+            # 真正的中文剧名被 [] 或 【】 包裹：只去括号保留剧名与后续分隔符
+            stem = inner + rest
+            break
+
+    # 3. 季数修正：若显式指定 target_season 则统一替换；否则自动纠偏“高季数 + 总集数(>=100)”（如 S07E255 -> S01E255）
+    if not is_movie:
+        def _fix_se(m):
+            s_num = int(m.group(1))
+            e_raw = m.group(2)
+            e_num = int(e_raw)
+            if target_season is not None:
+                return f"S{int(target_season):02d}E{e_raw}"
+            if s_num > 1 and e_num >= 100:
+                return f"S01E{e_raw}"
+            return m.group(0)
+        stem = re.sub(r'(?i)(?<![A-Za-z0-9])S0*(\d{1,2})E(\d{1,4})(?=$|[^0-9])', _fix_se, stem)
+
+    # 3.2 自动去重开头连续重复的中文剧名（如 `胜意昭华.胜意昭华.S01E18...` -> `胜意昭华.S01E18...`，无需打标签也能自动修）
+    stem = re.sub(r'^([\u4e00-\u9fa5][^\s._\-]{1,30})(?:[\s._\-]+\1)+(?=[\s._\-]|$)', r'\1', stem)
+
+    # 3.5 方案A：剧名覆盖按原文件名有无中文自动区分
+    #     - 原文件名本身含中文 -> 自动用 `剧名=` 替换文件名中的旧剧名（如 `斗罗大陆.Soul.Land.S01E01` -> `斗罗大陆Ⅱ绝世唐门.S01E01`）
+    #     - 原文件名是纯英文 -> 默认不动英文文件名（保 Emby 刮削与字幕匹配），仅在额外打 `改文件名` 标签时强改
+    has_cn_in_stem = bool(re.search(r'[\u4e00-\u9fa5]', stem))
+    if custom_title and (has_cn_in_stem or force_rename):
+        safe_title = re.sub(r'[\\/*?"<>|]', '', str(custom_title).replace(':', '：')).strip(' .')
+        safe_title_dot = re.sub(r'\s+', '.', safe_title)
+        norm_stem = re.sub(r'[\s._\-]+', '', stem).lower()
+        norm_title = re.sub(r'[\s._\-]+', '', safe_title).lower()
+        if safe_title_dot and not norm_stem.startswith(norm_title):
+            if not is_movie:
+                m_ep_anchor = re.search(r'(?i)(?<![A-Za-z0-9])(S0*\d{1,2}E\d{1,4}|E(?:P)?\d{1,4})(?=$|[^0-9])', stem)
+                if m_ep_anchor:
+                    prefix_before = stem[:m_ep_anchor.start()]
+                    rest_from_ep = stem[m_ep_anchor.start():]
+                    # 若原文件仅写 EP01/E01 且指定了季数，顺手补齐为 SxxE01
+                    if target_season is not None and not rest_from_ep.upper().startswith('S'):
+                        rest_from_ep = re.sub(r'(?i)^E(?:P)?(\d{1,4})', lambda mm: f"S{int(target_season):02d}E{mm.group(1)}", rest_from_ep, count=1)
+                    # 若原文件在 SxxExx 前面带年份（如 2023.S01E01），保留该年份
+                    m_pre_year = re.search(r'(?:^|[\s._\-])((?:19|20)\d{2})[\s._\-]*$', prefix_before)
+                    if m_pre_year and m_pre_year.group(1) not in rest_from_ep:
+                        stem = f"{safe_title_dot}.{m_pre_year.group(1)}.{rest_from_ep}"
+                    else:
+                        stem = f"{safe_title_dot}.{rest_from_ep}"
+            else:
+                m_mv_anchor = re.search(
+                    r'(?i)(?:^|[\s._\-])((?:19|20)\d{2}|2160p|1080p|1080i|720p|4K|8K|UHD|WEB[\-.]?DL|WEBRip|Blu[\-.]?Ray|BDRip|REMUX|H\.?26[45]|x26[45]|HEVC|HDR|DoVi|DV)(?=$|[\s._\-])',
+                    stem
+                )
+                if m_mv_anchor:
+                    stem = f"{safe_title_dot}.{stem[m_mv_anchor.start(1):]}"
+
+    # 4. 特定标签开启时，去掉末尾制作组（如 -ADWeb、-UBWEB、-CSWEB、-QHstudIo@ADWeb）
+    if strip_group:
+        m_grp = re.search(r'-([A-Za-z0-9@._]{2,32})$', stem)
+        if m_grp:
+            grp_val = m_grp.group(1).strip()
+            if grp_val.lower() not in _NON_GROUP_DASH_SUFFIXES and not grp_val.isdigit():
+                stem = stem[:m_grp.start()].rstrip(' ._-')
+
+    stem = re.sub(r'\.{2,}', '.', stem).strip(' .')
+    return f"{stem}{sub_lang_ext}{ext}"
+
+def detect_total_ep_season_fix(video_tasks, parsed_folder_season, is_movie):
+    """检测整包是否属于“高季数 + 总集数(>=100)”混用（如 S07E255），若是则返回修正后的 Season 1"""
+    if is_movie or parsed_folder_season <= 1:
+        return parsed_folder_season, False
+    for _, vname in video_tasks:
+        m = re.search(r'(?i)(?<![A-Za-z0-9])S0*(\d{1,2})E0*(\d{1,4})(?=$|[^0-9])', vname)
+        if m and int(m.group(1)) > 1 and int(m.group(2)) >= 100:
+            return 1, True
+    return parsed_folder_season, False
 
 def parse_torrent_info(torrent_name):
     raw = torrent_name.strip()
@@ -1639,6 +2191,7 @@ def parse_torrent_info(torrent_name):
     # 6. 将残留的 . 和 _ 还原为空格（保留小数点如 3.14）
     s = re.sub(r'(?<!\d)[._]+|[._]+(?!\d)', ' ', s)
     pure_drama_name = re.sub(r'\s+', ' ', s).strip(' -')
+    pure_drama_name = re.sub(r'^([\u4e00-\u9fa5][^\s._\-]{1,30})(?:[\s._\-]+\1)+$', r'\1', pure_drama_name)
     return pure_drama_name, folder_season, extracted_year
 
 async def fetch_tmdb_year(title):
@@ -1661,7 +2214,7 @@ async def probe_189_exists(full_md5, slice_md5, file_size, display_name):
     url = f"{STEWARD_BASE_URL}/api/probe_189"
     payload = {"md5": full_md5, "sliceMd5": slice_md5, "size": file_size, "name": display_name}
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False, proxy=None) as client:
             resp = await client.post(url, json=payload)
             if resp.status_code == 200:
                 data = resp.json()
@@ -1686,7 +2239,7 @@ async def ensure_189_cas_dual_write(cas_target_full, final_cas_path, sub_path, c
     headers_get = {"Authorization": olist_token, "Content-Type": "application/json"}
 
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False, proxy=None) as client:
             await asyncio.sleep(3)
             try:
                 await client.post(list_url, json={"path": parent_cloud_dir, "refresh": True, "page": 1, "per_page": 0}, headers=headers_get)
@@ -1716,7 +2269,7 @@ async def ensure_189_cas_dual_write(cas_target_full, final_cas_path, sub_path, c
 async def remove_openlist_file(olist_url, olist_token, dir_path, file_name):
     try:
         headers = {"Authorization": olist_token, "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False, proxy=None) as client:
             try:
                 await client.post(f"{olist_url}/api/fs/list", json={"path": dir_path, "refresh": True, "page": 1, "per_page": 0}, headers=headers)
             except: pass
@@ -1741,7 +2294,7 @@ async def bg_fetch_cas_task(cas_target_full, final_cas_path, sub_path, cas_file_
     
     for attempt in range(max_attempts):
         try:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=20.0, trust_env=False, proxy=None, follow_redirects=True) as client:
                 if attempt % 3 == 0:
                     try:
                         await client.post(list_url, json={"path": parent_cloud_dir, "refresh": True, "page": 1, "per_page": 0}, headers=headers_get)
@@ -1866,6 +2419,19 @@ async def main():
         is_double_upload = True
         raw_tag = raw_tag.replace("双传", "")
 
+    # 默认不进池，只有显式带 进池/入池 (#进池/#入池) 且未写 不进池/不入池 时才上报主服推送到共享池
+    is_push_pool = False
+    has_block_pool = False
+    for kw in ("#不进池", "不进池", "#不入池", "不入池"):
+        if kw in raw_tag:
+            has_block_pool = True
+            raw_tag = raw_tag.replace(kw, "")
+    for kw in ("#进池", "进池", "#入池", "入池"):
+        if kw in raw_tag:
+            if not has_block_pool:
+                is_push_pool = True
+            raw_tag = raw_tag.replace(kw, "")
+
     is_wash_189 = False
     is_wash_139 = False
     if "全洗码" in raw_tag:
@@ -1949,6 +2515,24 @@ async def main():
         custom_year = year_match_tag.group(1).strip()
         raw_tag = raw_tag.replace(year_match_tag.group(0), "")
 
+    is_strip_group = False
+    for grp_kw in ("#去制作组", "去制作组", "#去组", "去组"):
+        if grp_kw in raw_tag:
+            is_strip_group = True
+            raw_tag = raw_tag.replace(grp_kw, "")
+
+    is_force_rename = False
+    for fr_kw in ("#改文件名", "改文件名"):
+        if fr_kw in raw_tag:
+            is_force_rename = True
+            raw_tag = raw_tag.replace(fr_kw, "")
+
+    custom_season = None
+    season_match_tag = re.search(r'(?i)(?:季|季数|(?<![A-Za-z0-9])S)[=：:]0*(\d{1,2})(?=$|[\s,，])', raw_tag)
+    if season_match_tag:
+        custom_season = int(season_match_tag.group(1))
+        raw_tag = raw_tag.replace(season_match_tag.group(0), "")
+
     remaining_tags = raw_tag.replace(",", " ").replace("，", " ")
     remaining_tags = " ".join(remaining_tags.split()).strip()
     
@@ -1970,6 +2554,8 @@ async def main():
     add_task_history(torrent_name, recorded_save_path, category, raw_tag_original)
     
     parsed_name, folder_season, parsed_year = parse_torrent_info(torrent_name)
+    if custom_season is not None:
+        folder_season = custom_season
 
     if custom_drama_name:
         pure_drama_name = custom_drama_name
@@ -2122,6 +2708,7 @@ async def main():
     # ========================================================
     # 🚦 全局单行道排队锁 (支持闲时窗口自动解锁让道)
     # ========================================================
+    main_crashed = False
     try:
         if is_idle_mode:
             await ensure_idle_window_and_lock()
@@ -2148,10 +2735,19 @@ async def main():
             if not save_path.lower().endswith('.!qb') and save_path.lower().endswith(('.mp4', '.mkv', '.ts', '.flv')):
                 video_tasks.append((save_path, os.path.basename(save_path)))
 
+        # 🔧 季数与总集数混用自动纠偏（如 S07E255 -> 目录 Season 1 + 文件名 S01E255）
+        effective_season_override = custom_season
+        if not is_movie and custom_season is None:
+            fixed_s, was_fixed = detect_total_ep_season_fix(video_tasks, folder_season, is_movie)
+            if was_fixed:
+                await notify_steward_log(f"🔧 [季数纠偏] 检测到季数(S{folder_season:02d})与总集数(>=100)混用，自动修正目录为 Season {fixed_s} 并规范文件名为 S{fixed_s:02d}！")
+                folder_season = fixed_s
+                effective_season_override = fixed_s
+
         if subtitle_tasks:
             await notify_steward_log(f"📝 [字幕直通] 发现 {len(subtitle_tasks)} 个外挂字幕，正在直接提取至本地归档目录...")
             for sub_path_item, sub_name in subtitle_tasks:
-                sub_name_clean = sub_name.replace("'", "")
+                sub_name_clean = sanitize_upload_filename(sub_name, is_movie=is_movie, target_season=effective_season_override, strip_group=is_strip_group, custom_title=custom_drama_name, force_rename=is_force_rename)
                 
                 ep_num = extract_pure_episode(sub_name_clean, drama_anchor=pure_drama_name)
                 if ep_num is None:
@@ -2162,12 +2758,26 @@ async def main():
                 if not is_only_139:
                     local_cas_dir_189 = f"{STAGING_BASE_DIR}/{rel_sub_dir}".replace("//", "/")
                     os.makedirs(local_cas_dir_189, exist_ok=True)
-                    shutil.copy2(sub_path_item, os.path.join(local_cas_dir_189, sub_name_clean))
+                    dst_sub_189 = os.path.join(local_cas_dir_189, sub_name_clean)
+                    try:
+                        shutil.copy2(sub_path_item, dst_sub_189)
+                    except Exception:
+                        try:
+                            shutil.copyfile(sub_path_item, dst_sub_189)
+                        except Exception:
+                            pass
                 
                 if is_double_upload or is_only_139:
                     m_local_cas_dir_139 = f"{MOBILE_STAGING_BASE_DIR}/{rel_sub_dir}".replace("//", "/")
                     os.makedirs(m_local_cas_dir_139, exist_ok=True)
-                    shutil.copy2(sub_path_item, os.path.join(m_local_cas_dir_139, sub_name_clean))
+                    dst_sub_139 = os.path.join(m_local_cas_dir_139, sub_name_clean)
+                    try:
+                        shutil.copy2(sub_path_item, dst_sub_139)
+                    except Exception:
+                        try:
+                            shutil.copyfile(sub_path_item, dst_sub_139)
+                        except Exception:
+                            pass
 
         if not video_tasks:
             await notify_steward_log(f"⚠️ [交接终止] 未在路径 `{save_path}` 下发现任何有效视频文件。")
@@ -2196,6 +2806,18 @@ async def main():
             effective_189_threads = int(sc.get("upload_189_threads", UPLOAD_189_THREADS))
             effective_139_mode = tag_139_mode_override or sc.get("upload_139_mode", UPLOAD_139_MODE)
             effective_139_fallback = bool(sc.get("upload_139_fallback_openlist", UPLOAD_139_FALLBACK_OPENLIST))
+            if sc.get("yun139_accounts"):
+                direct_139_uploader.set_steward_slots(
+                    sc.get("yun139_accounts", []),
+                    sc.get("yun139_strategy", "slot1"),
+                )
+            if sc.get("yun139_auth"):
+                direct_139_uploader.set_steward_auth(
+                    sc.get("yun139_auth", ""),
+                    sc.get("yun139_slot", 0),
+                    sc.get("yun139_temp_folder_id", ""),
+                    sc.get("yun139_has_cookie", False),
+                )
             fresh_slots = {int(a["slot"]): dict(a) for a in sc.get("accounts", []) if a.get("slot")}
             if fresh_slots:
                 steward_slots_map = fresh_slots
@@ -2208,19 +2830,19 @@ async def main():
         async def upload_189_native_with_failover(actual_video_path, actual_video_name, full_md5_val, slice_md5_val, target_total_bytes, junk_bytes):
             """
             189 原生直传精准故障切换：
-            - 按本机 SLOT_189_PRIORITY 主次顺序，优先个人云；
-            - 遇到 200G 流量超限 -> 标记该槽个人云满额，切下一个个人云卡槽；
-            - 遇到 S3 / 节点超时类错误 -> 立即切家庭云兜底（优先同槽家庭云，再按主次顺序试其他家庭云）；
-            - 遇到凭证/IP错误 -> 通知主服务器统一刷新该卡槽凭证后重试。
-            返回: (success: bool, is_rapid: bool, used_desc: str, last_err: str)
+            - 200G 流量超限 (quota) -> 标记该槽满额，切下一个同梯队卡槽；
+            - 凭证/IP异常 (auth/ip_mismatch) -> 刷新凭证重试1次，仍失败才切下个卡槽；
+            - S3 / 节点超时 (s3) -> 不再试其他个人云，直接切家庭云兜底；
+            - 分片MD5不匹配 (md5_mismatch) -> 立即熔断不换卡，交由外层重算MD5或直切5244；
+            - 本地文件不可读 (local_io) -> 立即熔断不换卡、不走5244。
+            返回: (success: bool, is_rapid: bool, used_desc: str, last_err: str, slot_num, err_kind: str)
             """
-            # 构造本机有序卡槽列表
             ordered_slot_nums = [s for s in SLOT_189_PRIORITY if s in steward_slots_map]
             for s in sorted(steward_slots_map.keys()):
                 if s not in ordered_slot_nums:
                     ordered_slot_nums.append(s)
             if not ordered_slot_nums:
-                return False, False, "", "主服务器未返回任何可用 189 卡槽", None
+                return False, False, "", "主服务器未返回任何可用 189 卡槽", None, "other"
 
             ex_personal, ex_family = direct_189_uploader._load_quota_state()
 
@@ -2255,6 +2877,7 @@ async def main():
                 return False, False, Direct189Error("auth", "凭证刷新后依然失败")
 
             last_err_msg = ""
+            last_err_kind = "other"
             switch_to_family_from_slot = None
 
             # === 第一梯队：按本机主次顺序遍历个人云 ===
@@ -2268,9 +2891,10 @@ async def main():
                 await notify_steward_log(f"🚀 [189原生直传] 卡槽{s_num}(个人云) 启动 {effective_189_threads} 线程上传: `{actual_video_name}`")
                 ok, is_r, err = await _try_one_channel("personal", s_num)
                 if ok:
-                    return True, is_r, f"卡槽{s_num}(个人云)", "", s_num
+                    return True, is_r, f"卡槽{s_num}(个人云)", "", s_num, ""
 
                 last_err_msg = str(err)
+                last_err_kind = err.kind
                 if err.kind == "quota":
                     direct_189_uploader._mark_quota_exhausted("personal", s_num)
                     ex_personal.add(s_num)
@@ -2280,6 +2904,12 @@ async def main():
                     await notify_steward_log(f"🔀 [S3故障切家庭云] 卡槽{s_num}(个人云) 遭遇 S3/节点超时 ({last_err_msg[:100]})，不再试其他个人云，立即切家庭云兜底！", level="WARNING")
                     switch_to_family_from_slot = s_num
                     break
+                elif err.kind == "md5_mismatch":
+                    await notify_steward_log(f"🚫 [分片MD5不匹配·熔断换卡] 卡槽{s_num}(个人云) 报 SliceMd5/FileMd5 校验失败 ({last_err_msg[:100]})，绝不盲切其他卡槽！", level="WARNING")
+                    return False, False, "", last_err_msg, None, "md5_mismatch"
+                elif err.kind == "local_io":
+                    await notify_steward_log(f"🚫 [本地文件不可读] {last_err_msg[:140]}，停止盲目切换卡槽。", level="ERROR")
+                    return False, False, "", last_err_msg, None, "local_io"
                 else:
                     await notify_steward_log(f"⚠️ [189原生个人云异常] 卡槽{s_num} 报错 ({last_err_msg[:100]})，顺延尝试下一卡槽...", level="WARNING")
                     continue
@@ -2300,26 +2930,37 @@ async def main():
                 await notify_steward_log(f"🛡️ [189原生家庭云兜底] 卡槽{s_num}(家庭云) 启动 {effective_189_threads} 线程上传: `{actual_video_name}`")
                 ok, is_r, err = await _try_one_channel("family", s_num)
                 if ok:
-                    return True, is_r, f"卡槽{s_num}(家庭云兜底)", "", s_num
+                    return True, is_r, f"卡槽{s_num}(家庭云兜底)", "", s_num, ""
 
                 last_err_msg = str(err)
+                last_err_kind = err.kind
                 if err.kind == "quota":
                     direct_189_uploader._mark_quota_exhausted("family", s_num)
                     ex_family.add(s_num)
                     await notify_steward_log(f"🚨 [额度熔断-189家庭云] 卡槽{s_num}(家庭云) 今日额度已满，切换下一个家庭云卡槽...", level="WARNING")
+                elif err.kind == "md5_mismatch":
+                    await notify_steward_log(f"🚫 [分片MD5不匹配·熔断换卡] 卡槽{s_num}(家庭云) 报 MD5 校验失败 ({last_err_msg[:100]})，绝不盲切其他卡槽！", level="WARNING")
+                    return False, False, "", last_err_msg, None, "md5_mismatch"
+                elif err.kind == "local_io":
+                    await notify_steward_log(f"🚫 [本地文件不可读] {last_err_msg[:140]}，停止盲目切换家庭云卡槽。", level="ERROR")
+                    return False, False, "", last_err_msg, None, "local_io"
                 else:
                     await notify_steward_log(f"⚠️ [189家庭云异常] 卡槽{s_num} 报错: {last_err_msg[:120]}", level="WARNING")
 
-            return False, False, "", last_err_msg or "所有可用 189 原生卡槽均上传失败", None
+            return False, False, "", last_err_msg or "所有可用 189 原生卡槽均上传失败", None, last_err_kind
 
         async def write_189_cas_native_or_fallback(preferred_slot_num, rel_sub_dir, cas_target_full, final_cas_path, sub_path, cas_file_name, cas_b64_bytes):
             """方案二：优先向本次上传卡槽的个人云 CAS 归档目录原生写入 .cas（家庭云兜底传的写同卡槽个人云，满额/异常自动滑点其他个人云；彻底脱离 5244）"""
-            # 1. 本地原子落盘（最高优先级保障）
-            os.makedirs(os.path.dirname(final_cas_path), exist_ok=True)
-            temp_cas_path = f"{final_cas_path}.{os.getpid()}.tmp"
-            with open(temp_cas_path, "wb") as f:
-                f.write(cas_b64_bytes)
-            os.replace(temp_cas_path, final_cas_path)
+            # 1. 本地原子落盘（最高优先级保障，异常不静默崩掉任务）
+            try:
+                os.makedirs(os.path.dirname(final_cas_path), exist_ok=True)
+                temp_cas_path = f"{final_cas_path}.{os.getpid()}.tmp"
+                with open(temp_cas_path, "wb") as f:
+                    f.write(cas_b64_bytes)
+                os.replace(temp_cas_path, final_cas_path)
+            except Exception as loc_e:
+                await notify_steward_log(f"❌ [本地CAS落盘失败] `{final_cas_path}` 写入失败 ({type(loc_e).__name__}: {loc_e})", level="ERROR")
+                return False
 
             # 2. 原生模式下，按方案二原生直传 .cas 到个人云归档目录
             if effective_189_mode == "native" and steward_slots_map:
@@ -2391,11 +3032,36 @@ async def main():
         # ========================================================
         # 🏁 阶段一：全力保障天翼主盘 (极速串行，不受其他盘干扰)
         # ========================================================
+        pool_push_queue = []
+
+        def enqueue_pool_cas(cas_path, remux_flag, ep_val):
+            if not is_push_pool or not os.path.isfile(cas_path):
+                return
+            try:
+                with open(cas_path, "r", encoding="utf-8", errors="ignore") as fc:
+                    raw_b64 = "".join(fc.read().strip().split())
+                if not raw_b64:
+                    return
+                pool_push_queue.append({
+                    "base64": raw_b64,
+                    "filename": os.path.basename(cas_path),
+                    "is_remux": bool(remux_flag),
+                    "title": pure_drama_name,
+                    "year": year,
+                    "media_type": "movie" if is_movie else "tv",
+                    "season": folder_season if not is_movie else None,
+                    "episode": ep_val if not is_movie else None,
+                })
+            except Exception:
+                pass
+
         if not is_only_139:
             await notify_steward_log(f"📦 [主盘交接启动] 共 {len(video_tasks)} 个视频，优先全力送入天翼...")
 
-            for actual_video_path, actual_video_name in video_tasks:
-                actual_video_name = actual_video_name.replace("'", "")
+            for actual_video_path, raw_video_name in video_tasks:
+                actual_video_name = sanitize_upload_filename(raw_video_name, is_movie=is_movie, target_season=effective_season_override, strip_group=is_strip_group, custom_title=custom_drama_name, force_rename=is_force_rename)
+                if actual_video_name != raw_video_name.replace("'", ""):
+                    await notify_steward_log(f"✏️ [文件名规范] `{raw_video_name}` ➔ `{actual_video_name}`")
                 if not os.path.exists(actual_video_path):
                     all_189_cas_ok = False
                     continue
@@ -2425,15 +3091,17 @@ async def main():
                 local_cas_dir = f"{STAGING_BASE_DIR}{sub_path}".replace("//", "/")
                 final_cas_path = os.path.join(local_cas_dir, cas_file_name)
                 
-                if os.path.exists(final_cas_path):
+                if os.path.exists(final_cas_path) and os.path.getsize(final_cas_path) > 0:
                     await notify_steward_log(f"⏭️ [天翼跳过] 侦测到本地已存在镜像 `{cas_file_name}`，执行跳过处理。")
                     await trigger_189_local_script(final_cas_path) 
+                    enqueue_pool_cas(final_cas_path, is_wash_189, ep_num)
                     continue
 
                 # 🌙 开传当前集前核验闲时窗口（超时主动解锁让道，醒来重抢锁并刷新通道）
                 await ensure_idle_window_and_lock("-189")
-                if os.path.exists(final_cas_path):
+                if os.path.exists(final_cas_path) and os.path.getsize(final_cas_path) > 0:
                     await trigger_189_local_script(final_cas_path)
+                    enqueue_pool_cas(final_cas_path, is_wash_189, ep_num)
                     continue
 
                 target_dir = f"{current_mount}/{rel_sub_dir}"
@@ -2458,9 +3126,14 @@ async def main():
                 else:
                     junk_data = b''
                     target_total_bytes = total_bytes
-                    full_md5_189, slice_md5_189, cas_b64_bytes_189 = await asyncio.get_running_loop().run_in_executor(
-                        None, calc_189_cas_info, actual_video_path, actual_video_name, b""
-                    )
+                    try:
+                        full_md5_189, slice_md5_189, cas_b64_bytes_189 = await asyncio.get_running_loop().run_in_executor(
+                            None, calc_189_cas_info, actual_video_path, actual_video_name, b""
+                        )
+                    except Exception as hash_e:
+                        all_189_cas_ok = False
+                        await notify_steward_log(f"❌ [哈希计算失败] `{actual_video_name}` 读取异常 ({type(hash_e).__name__}: {hash_e})，跳过本集！", level="ERROR")
+                        continue
                     probe_ok, probe_blacklisted, probe_err = await probe_189_exists(full_md5_189, slice_md5_189, total_bytes, actual_video_name)
                     if probe_ok:
                         await notify_steward_log(f"⚡ [189无痕秒传命中] 云端已有原文件且无黑名单，跳过视频上传（0流量/无残留），直接双端写出CAS: `{actual_video_name}`")
@@ -2472,14 +3145,20 @@ async def main():
                         success_msg = f"<b>{actual_video_name}</b><br>189 无痕秒传探测命中（已通过黑名单校验），已零流量直出双端 CAS！"
                         bg_tasks.append(asyncio.create_task(send_push_notification("✅ PT免传秒入库", success_msg)))
                         await trigger_189_local_script(final_cas_path)
+                        enqueue_pool_cas(final_cas_path, False, ep_num)
                         continue
                     elif probe_blacklisted:
                         junk_data = ''.join(random.choices(string.ascii_letters + string.digits, k=16)).encode('utf-8')
                         target_total_bytes = total_bytes + len(junk_data)
                         await notify_steward_log(f"🛡️ [黑名单自动洗码-189] 探测命中天翼版权黑名单，已自动为 `{actual_video_name}` 注入随机特征码并转入洗码上传...", level="WARNING")
-                        full_md5_189, slice_md5_189, cas_b64_bytes_189 = await asyncio.get_running_loop().run_in_executor(
-                            None, calc_189_cas_info, actual_video_path, actual_video_name, junk_data
-                        )
+                        try:
+                            full_md5_189, slice_md5_189, cas_b64_bytes_189 = await asyncio.get_running_loop().run_in_executor(
+                                None, calc_189_cas_info, actual_video_path, actual_video_name, junk_data
+                            )
+                        except Exception as hash_e:
+                            all_189_cas_ok = False
+                            await notify_steward_log(f"❌ [洗码哈希失败] `{actual_video_name}` 读取异常 ({type(hash_e).__name__}: {hash_e})，跳过本集！", level="ERROR")
+                            continue
                     else:
                         if probe_err:
                             await notify_steward_log(f"⚠️ [189探测跳过] 探测接口未返回命中 ({probe_err})，自动回退完整上传: `{actual_video_name}`", level="WARNING")
@@ -2495,12 +3174,40 @@ async def main():
                 # 🚀 优先走 189 原生直传（若后台/标签设置为 native 且已拿到主服务器卡槽）
                 if effective_189_mode == "native" and steward_slots_map:
                     if not full_md5_189:
-                        full_md5_189, slice_md5_189, cas_b64_bytes_189 = await asyncio.get_running_loop().run_in_executor(
-                            None, calc_189_cas_info, actual_video_path, actual_video_name, junk_data
-                        )
-                    nat_ok, nat_rapid, nat_desc, nat_err, nat_slot = await upload_189_native_with_failover(
+                        try:
+                            full_md5_189, slice_md5_189, cas_b64_bytes_189 = await asyncio.get_running_loop().run_in_executor(
+                                None, calc_189_cas_info, actual_video_path, actual_video_name, junk_data
+                            )
+                        except Exception as hash_e:
+                            all_189_cas_ok = False
+                            await notify_steward_log(f"❌ [洗码哈希失败] `{actual_video_name}` 读取异常 ({type(hash_e).__name__}: {hash_e})，跳过本集！", level="ERROR")
+                            continue
+                    nat_ok, nat_rapid, nat_desc, nat_err, nat_slot, nat_err_kind = await upload_189_native_with_failover(
                         actual_video_path, actual_video_name, full_md5_189, slice_md5_189, target_total_bytes, junk_data
                     )
+                    # 🔍 若遇到 SliceMd5/FileMd5 校验不匹配：立刻重算一次 MD5（绝不盲切其他卡槽）
+                    if not nat_ok and nat_err_kind == "md5_mismatch":
+                        try:
+                            new_raw_size = os.path.getsize(actual_video_path)
+                            new_total_bytes = new_raw_size + len(junk_data)
+                            new_full_md5, new_slice_md5, new_cas_b64 = await asyncio.get_running_loop().run_in_executor(
+                                None, calc_189_cas_info, actual_video_path, actual_video_name, junk_data
+                            )
+                        except Exception as rehash_e:
+                            all_189_cas_ok = False
+                            await notify_steward_log(f"❌ [MD5重算失败] `{actual_video_name}` 读取异常 ({type(rehash_e).__name__}: {rehash_e})，跳过本集！", level="ERROR")
+                            continue
+                        if (new_full_md5 != full_md5_189) or (new_slice_md5 != slice_md5_189) or (new_total_bytes != target_total_bytes):
+                            await notify_steward_log(f"🔄 [MD5重算更新] 检测到 `{actual_video_name}` 哈希/体积已变化（落盘刷写完成），使用最新 MD5 原生重试 1 次...", level="WARNING")
+                            full_md5_189, slice_md5_189, cas_b64_bytes_189 = new_full_md5, new_slice_md5, new_cas_b64
+                            target_total_bytes = new_total_bytes
+                            headers["Content-Length"] = str(target_total_bytes)
+                            nat_ok, nat_rapid, nat_desc, nat_err, nat_slot, nat_err_kind = await upload_189_native_with_failover(
+                                actual_video_path, actual_video_name, full_md5_189, slice_md5_189, target_total_bytes, junk_data
+                            )
+                        else:
+                            await notify_steward_log(f"🔀 [MD5未变化·直切5244] 重算 MD5 与原值完全一致，跳过无意义原生重试，直接转交 OpenList 5244！", level="WARNING")
+
                     if nat_ok:
                         os.makedirs(local_cas_dir, exist_ok=True)
                         cas_ok = await write_189_cas_native_or_fallback(nat_slot, rel_sub_dir, cas_target_full, final_cas_path, sub_path, cas_file_name, cas_b64_bytes_189)
@@ -2510,10 +3217,15 @@ async def main():
                         success_msg = f"<b>{actual_video_name}</b><br>189 {nat_desc} {mode_txt}成功，已双端写出 CAS！"
                         bg_tasks.append(asyncio.create_task(send_push_notification("✅ PT入库成功(189原生)", success_msg)))
                         await trigger_189_local_script(final_cas_path)
+                        enqueue_pool_cas(final_cas_path, bool(junk_data), ep_num)
+                        continue
+                    elif nat_err_kind == "local_io":
+                        all_189_cas_ok = False
+                        await notify_steward_log(f"❌ [本地文件不可读·跳过] `{actual_video_name}` 无法读取 ({nat_err[:120]})，不再盲走 5244，已保留记录供排查。", level="ERROR")
                         continue
                     else:
                         if effective_189_fallback:
-                            await notify_steward_log(f"⚠️ [189原生兜底] 所有原生通道均失败 ({nat_err[:100]})，自动回退 OpenList 5244 上传...", level="WARNING")
+                            await notify_steward_log(f"⚠️ [189原生兜底] 原生通道未通过 ({nat_err[:100]})，自动回退 OpenList 5244 上传...", level="WARNING")
                         else:
                             all_189_cas_ok = False
                             err_msg = f"<b>{actual_video_name}</b><br>189 原生直传失败（已关闭 5244 回退）: {nat_err[:120]}"
@@ -2534,9 +3246,12 @@ async def main():
                 async def try_heal_189_fake_fail(check_dir, wait_schedule, reason_tag):
                     nonlocal full_md5_189, slice_md5_189, cas_b64_bytes_189, all_189_cas_ok
                     if not full_md5_189:
-                        full_md5_189, slice_md5_189, cas_b64_bytes_189 = await asyncio.get_running_loop().run_in_executor(
-                            None, calc_189_cas_info, actual_video_path, actual_video_name, junk_data
-                        )
+                        try:
+                            full_md5_189, slice_md5_189, cas_b64_bytes_189 = await asyncio.get_running_loop().run_in_executor(
+                                None, calc_189_cas_info, actual_video_path, actual_video_name, junk_data
+                            )
+                        except Exception:
+                            return False
                     for idx, wait_s in enumerate(wait_schedule):
                         if wait_s > 0:
                             await asyncio.sleep(wait_s)
@@ -2552,6 +3267,7 @@ async def main():
                             success_msg = f"<b>{actual_video_name}</b><br>天翼假失败自愈成功（{reason_tag}），免重传直接写出双端 CAS！"
                             bg_tasks.append(asyncio.create_task(send_push_notification("✅ PT入库成功(假失败自愈)", success_msg)))
                             await trigger_189_local_script(final_cas_path)
+                            enqueue_pool_cas(final_cas_path, bool(junk_data), ep_num)
                             return True
                     return False
                 
@@ -2565,8 +3281,12 @@ async def main():
                         cas_target_full = f"{target_full}.cas"
                         headers["File-Path"] = quote(target_full)
 
-                    if os.path.exists(final_cas_path):
+                    if os.path.exists(final_cas_path) and os.path.getsize(final_cas_path) > 0:
                         upload_success = True
+                        break
+
+                    if not os.path.exists(actual_video_path):
+                        await notify_steward_log(f"❌ [本地文件缺失·熔断] `{actual_video_name}` 在磁盘已不存在，立即停止重试并释放上传通道！", level="ERROR")
                         break
 
                     if attempt > 0 and last_failed_dir:
@@ -2595,7 +3315,7 @@ async def main():
                                     
                                     yield chunk
 
-                            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=300.0, pool=None)) as client:
+                            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=300.0, pool=None), trust_env=False, proxy=None) as client:
                                 resp = await client.put(put_url, content=file_iter(), headers=headers)
                                 
                         if resp.json().get("code") == 200:
@@ -2610,6 +3330,8 @@ async def main():
                                 all_189_cas_ok = False
                             
                             await trigger_189_local_script(final_cas_path)
+                            if cas_ok:
+                                enqueue_pool_cas(final_cas_path, bool(junk_data), ep_num)
                             break 
                         else:
                             err_json = resp.json().get('message', '')
@@ -2673,6 +3395,9 @@ async def main():
                                 await notify_steward_log(f"🔄 [异常换道] 检测到分片会话失效，本集临时切换至备用通道 `{next_mount}` 重试（不影响主通道额度状态）...", level="INFO")
                             
                     except Exception as e:
+                        if _classify_189_error(e) == "local_io":
+                            await notify_steward_log(f"❌ [本地文件缺失/不可读·熔断] `{actual_video_name}` ({e})，立即中止重试并释放上传通道！", level="ERROR")
+                            break
                         await notify_steward_log(f"⚠️ [网络异常] `{actual_video_name}` 第 {attempt+1} 次崩溃: {e}", level="WARNING")
                         if any(k in str(e).lower() for k in ("timed out", "timeout", "deadline", "read")):
                             try:
@@ -2700,6 +3425,9 @@ async def main():
 
         if not is_only_139:
             await notify_steward_log(f"🏁 [天翼主盘完毕] 该种子的所有有效增量视频文件已全部完成天翼入库！")
+            if is_push_pool and pool_push_queue:
+                await notify_steward_log(f"📡 [片池上报] 命中 `进池` 标签，正在将 {len(pool_push_queue)} 条 189 CAS 发往主服 5000 统一入池...")
+                await push_pool_to_steward(pool_push_queue)
 
 
         # ========================================================
@@ -2713,63 +3441,226 @@ async def main():
             await notify_steward_log(f"🚀 [备盘战术启动] 启动 139 备盘入库队列 (当前模式: {'原生直传' if effective_139_mode == 'native' else 'OpenList 5255'})...")
 
             async def process_139_episode(video_path, video_name):
+                video_name = sanitize_upload_filename(video_name, is_movie=is_movie, target_season=effective_season_override, strip_group=is_strip_group, custom_title=custom_drama_name, force_rename=is_force_rename)
                 m_target_dir = f"{MOBILE_MOUNT_ROOT}/{category}/{folder_name}" if is_movie else f"{MOBILE_MOUNT_ROOT}/{category}/{folder_name}/Season {folder_season}"
                 m_target_full = f"{m_target_dir}/{video_name}".replace("//", "/")
                 cas_file_name = f"{video_name}.cas"
                 m_sub_path = m_target_dir.replace(MOBILE_MOUNT_ROOT, "", 1).lstrip("/")
                 m_local_cas_dir = f"{MOBILE_STAGING_BASE_DIR}/{m_sub_path}".replace("//", "/")
                 m_final_cas_path = os.path.join(m_local_cas_dir, cas_file_name)
-                
-                if os.path.exists(m_final_cas_path):
+
+                if os.path.exists(m_final_cas_path) and os.path.getsize(m_final_cas_path) > 0:
                     await notify_steward_log(f"⏭️ [移动跳过] 侦测到已存在镜像 `{cas_file_name}`。")
                     await trigger_strm_sync("139", m_target_dir)
                     return True
 
-                total_bytes = os.path.getsize(video_path)
+                if not os.path.exists(video_path):
+                    await notify_steward_log(f"❌ [139文件缺失·跳过] 本地视频不存在: `{video_path}`", level="ERROR")
+                    return False
+                try:
+                    total_bytes = os.path.getsize(video_path)
+                except OSError as sz_e:
+                    await notify_steward_log(f"❌ [139本地文件不可读·熔断] `{video_name}` 无法读取 ({sz_e})，不回退 5255、不休眠重试！", level="ERROR")
+                    return False
+                if total_bytes < 1024 * 1024:
+                    await notify_steward_log(f"⚠️ [空壳拦截-139] `{video_name}` 体积极度异常 ({total_bytes} bytes)，跳过上传！", level="WARNING")
+                    return False
+
                 retry_count = 0
                 cached_sha256_139 = None
-                
+                skip_native_139 = False
+
                 while True:
                     await ensure_idle_window_and_lock("-139")
-                    if os.path.exists(m_final_cas_path):
+                    if os.path.exists(m_final_cas_path) and os.path.getsize(m_final_cas_path) > 0:
                         return True
 
                     try:
                         await sync_steward_config()
-                        if effective_139_mode == "native" and direct_139_uploader.is_configured():
-                            try:
-                                if is_wash_139:
-                                    junk_data_139 = ''.join(random.choices(string.ascii_letters + string.digits, k=16)).encode('utf-8')
-                                    await notify_steward_log(f"🕵️ [139原生直传/洗码] 正在对 `{video_name}` 注入随机码并启动 {YUN139_UPLOAD_THREADS} 线程满速直传...")
+                        if not skip_native_139 and effective_139_mode == "native" and direct_139_uploader.is_configured():
+                            junk_data_139 = ''.join(random.choices(string.ascii_letters + string.digits, k=16)).encode('utf-8') if is_wash_139 else b""
+                            nat_139_ok = False
+                            is_rapid_139, sha256_139, cas_b64_139, used_139_slot = False, "", b"", None
+
+                            async def _run_139_native_failover(pre_sha=None, pre_sz=None):
+                                """139 双号容灾调度：SHA256 只算一次，按本机/主服顺序轮询卡槽，满额或异常无缝切另一号"""
+                                nonlocal cached_sha256_139
+                                if pre_sha:
+                                    eff_sha, eff_sz = pre_sha.lower(), pre_sz
                                 else:
-                                    junk_data_139 = b""
-                                    await notify_steward_log(f"🚀 [139原生直传] 正在对 `{video_name}` 进行秒传检测 / {YUN139_UPLOAD_THREADS} 线程满速直传...")
+                                    def _calc_139_sha_and_size():
+                                        try:
+                                            rsz = os.path.getsize(video_path)
+                                            hs = hashlib.sha256()
+                                            with open(video_path, "rb") as f_s:
+                                                while True:
+                                                    bf = f_s.read(4 * 1024 * 1024)
+                                                    if not bf:
+                                                        break
+                                                    hs.update(bf)
+                                            if junk_data_139:
+                                                hs.update(junk_data_139)
+                                            return hs.hexdigest().lower(), rsz
+                                        except OSError as io_e:
+                                            raise Direct139Error("local_io", f"计算139 SHA256读取失败({video_path}): {io_e}")
+                                    eff_sha, eff_sz = await asyncio.get_running_loop().run_in_executor(None, _calc_139_sha_and_size)
+                                    if not junk_data_139:
+                                        cached_sha256_139 = eff_sha
 
-                                is_rapid_139, sha256_139, _, cas_b64_139 = await asyncio.get_running_loop().run_in_executor(
-                                    None, direct_139_uploader.upload_and_get_cas, video_path, video_name, junk_data_139
-                                )
-                                os.makedirs(m_local_cas_dir, exist_ok=True)
-                                tmp_139_cas = f"{m_final_cas_path}.{os.getpid()}.tmp"
-                                with open(tmp_139_cas, "wb") as fc:
-                                    fc.write(cas_b64_139)
-                                os.replace(tmp_139_cas, m_final_cas_path)
+                                slot_order = direct_139_uploader.get_ordered_slot_nums()
+                                if not slot_order:
+                                    slot_order = [None]
+                                ex_139 = direct_139_uploader._load_quota_state()
+                                last_139_err = None
 
-                                # 优先原生直传 .cas 到 139 云端归档目录（彻底脱离 5255）；未配目录ID或失败时按开关回退 5255
+                                for s_idx, s_num in enumerate(slot_order):
+                                    if s_num in ex_139:
+                                        continue
+                                    s_label = f"卡槽{s_num}" if s_num else "本机配置"
+                                    if is_wash_139:
+                                        await notify_steward_log(f"🕵️ [139原生直传/洗码] {s_label} 正在对 `{video_name}` 注入随机码并启动 {YUN139_UPLOAD_THREADS} 线程满速直传...")
+                                    else:
+                                        await notify_steward_log(f"🚀 [139原生直传] {s_label} 正在对 `{video_name}` 进行秒传检测 / {YUN139_UPLOAD_THREADS} 线程满速直传...")
+                                    try:
+                                        r_rap, r_sha, _, r_cas = await asyncio.get_running_loop().run_in_executor(
+                                            None, direct_139_uploader.upload_and_get_cas,
+                                            video_path, video_name, junk_data_139, eff_sha, eff_sz, s_num
+                                        )
+                                        return r_rap, r_sha, r_cas, s_num
+                                    except Direct139Error as slot_e:
+                                        last_139_err = slot_e
+                                        if slot_e.kind in ("local_io", "hash_mismatch"):
+                                            raise
+                                        if slot_e.kind == "quota" and s_num:
+                                            direct_139_uploader._mark_quota_exhausted(s_num)
+                                            ex_139.add(s_num)
+                                            if s_idx < len(slot_order) - 1:
+                                                await notify_steward_log(f"🚨 [容量/额度熔断-139原生] {s_label} 今日容量或额度异常 ({str(slot_e)[:80]})，无缝切换下一个 139 卡槽！", level="WARNING")
+                                                continue
+                                        elif s_idx < len(slot_order) - 1:
+                                            await notify_steward_log(f"🔀 [139原生滑点切换] {s_label} 报错 ({str(slot_e)[:90]})，自动切换至下一个 139 卡槽重试...", level="WARNING")
+                                            continue
+                                        raise
+                                    except Exception as slot_e:
+                                        last_139_err = Direct139Error(_classify_139_error(slot_e), str(slot_e))
+                                        if last_139_err.kind == "local_io":
+                                            raise last_139_err
+                                        if s_idx < len(slot_order) - 1:
+                                            await notify_steward_log(f"🔀 [139原生滑点切换] {s_label} 报错 ({str(slot_e)[:90]})，自动切换至下一个 139 卡槽重试...", level="WARNING")
+                                            continue
+                                        raise last_139_err
+                                raise last_139_err or Direct139Error("quota", "所有可用 139 原生卡槽今日容量/额度已耗尽")
+
+                            try:
+                                is_rapid_139, sha256_139, cas_b64_139, used_139_slot = await _run_139_native_failover()
+                                nat_139_ok = True
+                            except Direct139Error as nat139_e:
+                                if nat139_e.kind == "local_io":
+                                    await notify_steward_log(f"❌ [139本地文件不可读·熔断] `{video_name}` 读盘失败 ({str(nat139_e)[:120]})，绝不回退 5255、不休眠空等！", level="ERROR")
+                                    return False
+                                elif nat139_e.kind == "hash_mismatch":
+                                    # 校验不匹配：重算一次 SHA256；若文件刚落盘有变化则原生重试 1 次，否则直接切 5255
+                                    try:
+                                        re_raw_size = os.path.getsize(video_path)
+                                        re_sha = await asyncio.get_running_loop().run_in_executor(None, calc_file_hash, video_path, "sha256")
+                                    except OSError as re_io:
+                                        await notify_steward_log(f"❌ [139重算哈希失败·熔断] `{video_name}` 无法读取 ({re_io})，停止重试！", level="ERROR")
+                                        return False
+                                    if re_raw_size != total_bytes or (cached_sha256_139 and re_sha != cached_sha256_139):
+                                        total_bytes = re_raw_size
+                                        cached_sha256_139 = re_sha
+                                        await notify_steward_log(f"🔄 [139哈希重算更新] 检测到 `{video_name}` 体积/哈希已刷新，使用最新 SHA256 原生重试 1 次...", level="WARNING")
+                                        try:
+                                            is_rapid_139, sha256_139, cas_b64_139, used_139_slot = await _run_139_native_failover()
+                                            nat_139_ok = True
+                                        except Direct139Error as nat139_e2:
+                                            if nat139_e2.kind == "local_io":
+                                                await notify_steward_log(f"❌ [139本地文件不可读·熔断] `{video_name}` 读盘失败 ({str(nat139_e2)[:120]})，停止重试！", level="ERROR")
+                                                return False
+                                            skip_native_139 = True
+                                            if effective_139_fallback and OLIST_139_TOKEN:
+                                                await notify_steward_log(f"🔀 [139原生二次失败·直切5255] ({str(nat139_e2)[:100]})，转交 OpenList 5255 队列...", level="WARNING")
+                                            else:
+                                                await notify_steward_log(f"❌ [139原生失败] `{video_name}` (已关闭/未配5255回退): {str(nat139_e2)[:120]}", level="ERROR")
+                                                return False
+                                    else:
+                                        skip_native_139 = True
+                                        if effective_139_fallback and OLIST_139_TOKEN:
+                                            await notify_steward_log(f"🔀 [139校验未变·直切5255] 原生报校验不匹配且本地文件未变，跳过原生重试，直切 OpenList 5255！", level="WARNING")
+                                        else:
+                                            await notify_steward_log(f"❌ [139原生校验失败] `{video_name}`: {str(nat139_e)[:120]}", level="ERROR")
+                                            return False
+                                elif nat139_e.kind in ("auth", "quota"):
+                                    skip_native_139 = True
+                                    if effective_139_fallback and OLIST_139_TOKEN:
+                                        await notify_steward_log(f"⚠️ [139原生凭证/容量异常·切5255] ({str(nat139_e)[:100]})，不再重试原生，回退 OpenList 5255...", level="WARNING")
+                                    else:
+                                        await notify_steward_log(f"❌ [139原生中止] 凭证或容量异常且未开启/未配置 5255 回退: {str(nat139_e)[:120]}", level="ERROR")
+                                        return False
+                                else:
+                                    if effective_139_fallback and OLIST_139_TOKEN:
+                                        await notify_steward_log(f"⚠️ [139原生回退] 原生直传报错 ({str(nat139_e)[:100]})，自动回退 OpenList 5255 队列...", level="WARNING")
+                                    else:
+                                        raise nat139_e
+                            except Exception as nat139_e:
+                                err_k = _classify_139_error(nat139_e)
+                                if err_k == "local_io":
+                                    await notify_steward_log(f"❌ [139本地文件不可读·熔断] `{video_name}` ({str(nat139_e)[:120]})，绝不回退 5255、不休眠重试！", level="ERROR")
+                                    return False
+                                if effective_139_fallback and OLIST_139_TOKEN:
+                                    await notify_steward_log(f"⚠️ [139原生回退] 原生直传报错 ({str(nat139_e)[:100]})，自动回退 OpenList 5255 队列...", level="WARNING")
+                                else:
+                                    raise nat139_e
+
+                            if nat_139_ok:
+                                # 本地 .cas 落盘与云端归档独立保护：绝不因本地写盘失败去重传整部视频
+                                try:
+                                    os.makedirs(m_local_cas_dir, exist_ok=True)
+                                    tmp_139_cas = f"{m_final_cas_path}.{os.getpid()}.tmp"
+                                    with open(tmp_139_cas, "wb") as fc:
+                                        fc.write(cas_b64_139)
+                                    os.replace(tmp_139_cas, m_final_cas_path)
+                                except Exception as cas_io_e:
+                                    await notify_steward_log(f"❌ [139本地CAS落盘失败] `{m_final_cas_path}` 写入失败 ({type(cas_io_e).__name__}: {cas_io_e})，不再重复上传视频！", level="ERROR")
+                                    return False
+
+                                # 优先用本次上传卡槽原生归档 .cas；若该卡槽未配归档目录或失败，自动借另一 139 卡槽归档
                                 cas_139_cloud_ok = False
-                                if YUN139_CAS_FOLDER_ID.strip():
+                                cas_candidates = []
+                                if used_139_slot is not None:
+                                    cas_candidates.append(used_139_slot)
+                                for s_opt in direct_139_uploader.get_ordered_slot_nums():
+                                    if s_opt not in cas_candidates:
+                                        cas_candidates.append(s_opt)
+                                if not cas_candidates:
+                                    cas_candidates = [None]
+
+                                ex_139_cas = direct_139_uploader._load_quota_state()
+                                has_any_cas_folder = False
+                                for cas_s in cas_candidates:
+                                    if cas_s in ex_139_cas:
+                                        continue
+                                    cas_root_id = direct_139_uploader.get_cas_folder_id_for_slot(cas_s)
+                                    if not cas_root_id:
+                                        continue
+                                    has_any_cas_folder = True
                                     try:
                                         await asyncio.get_running_loop().run_in_executor(
                                             None,
                                             direct_139_uploader.upload_small_bytes,
-                                            YUN139_CAS_FOLDER_ID.strip(), m_sub_path, cas_file_name, cas_b64_139
+                                            cas_root_id, m_sub_path, cas_file_name, cas_b64_139, cas_s
                                         )
                                         cas_139_cloud_ok = True
-                                        await notify_steward_log(f"🔗 [CAS原生双端就绪-139] 本地落盘 + 139云端原生归档: `/{m_sub_path}/{cas_file_name}`")
+                                        cas_s_txt = f"卡槽{cas_s}" if cas_s else "139云端"
+                                        await notify_steward_log(f"🔗 [CAS原生双端就绪-139] 本地落盘 + {cas_s_txt} 原生归档: `/{m_sub_path}/{cas_file_name}`")
+                                        break
                                     except Exception as c139_e:
-                                        await notify_steward_log(f"⚠️ [CAS原生补传失败-139] 报错: {str(c139_e)[:100]}", level="WARNING")
-                                if not cas_139_cloud_ok and OLIST_139_TOKEN and (not YUN139_CAS_FOLDER_ID.strip() or effective_139_fallback):
+                                        cas_s_txt = f"卡槽{cas_s}" if cas_s else "139"
+                                        await notify_steward_log(f"⚠️ [CAS原生补传失败-139] {cas_s_txt} 报错: {str(c139_e)[:100]}", level="WARNING")
+
+                                if not cas_139_cloud_ok and OLIST_139_TOKEN and (not has_any_cas_folder or effective_139_fallback):
                                     try:
-                                        async with httpx.AsyncClient(timeout=20.0) as h_cas:
+                                        async with httpx.AsyncClient(timeout=20.0, trust_env=False, proxy=None) as h_cas:
                                             await h_cas.put(
                                                 f"{OLIST_139_URL}/api/fs/put",
                                                 content=cas_b64_139,
@@ -2783,21 +3674,21 @@ async def main():
                                     except Exception:
                                         pass
 
+                                slot_desc_139 = f"卡槽{used_139_slot} " if used_139_slot else ""
                                 mode_desc = "秒传命中(0流量)" if is_rapid_139 else f"{YUN139_UPLOAD_THREADS}线程满速直传"
-                                success_msg_139 = f"<b>{video_name}</b><br>139 原生{mode_desc}成功，已直出双端 CAS！"
+                                success_msg_139 = f"<b>{video_name}</b><br>139 {slot_desc_139}原生{mode_desc}成功，已直出双端 CAS！"
                                 bg_tasks.append(asyncio.create_task(send_push_notification("✅ 139备盘入库成功", success_msg_139)))
                                 await trigger_strm_sync("139", m_target_dir)
-                                await notify_steward_log(f"✅ [139原生完毕] `{video_name}` ({mode_desc}) CAS 已落盘 (SHA256: {sha256_139[:8]}...)！")
+                                await notify_steward_log(f"✅ [139原生完毕] {slot_desc_139}`{video_name}` ({mode_desc}) CAS 已落盘 (SHA256: {sha256_139[:8]}...)！")
                                 return True
-                            except Exception as nat139_e:
-                                if effective_139_fallback:
-                                    await notify_steward_log(f"⚠️ [139原生回退] 原生直传报错 ({str(nat139_e)[:100]})，自动回退 OpenList 5255 队列...", level="WARNING")
-                                else:
-                                    raise nat139_e
+
+                        if not OLIST_139_TOKEN:
+                            await notify_steward_log(f"❌ [139中止] 未配置 OLIST_139_TOKEN，无法走 OpenList 5255 回退！", level="ERROR")
+                            return False
 
                         already_queued = False
                         try:
-                            async with httpx.AsyncClient(timeout=10.0) as h:
+                            async with httpx.AsyncClient(timeout=10.0, trust_env=False, proxy=None) as h:
                                 u_resp = await h.get(f"{OLIST_139_URL}/api/admin/task/upload/undone", headers={"Authorization": OLIST_139_TOKEN})
                                 if u_resp.status_code == 200 and u_resp.json().get("code") == 200:
                                     for t in u_resp.json().get("data", []):
@@ -2812,52 +3703,60 @@ async def main():
                                 junk_data_139 = ''.join(random.choices(string.ascii_letters + string.digits, k=16)).encode('utf-8')
                                 target_total_bytes_139 = total_bytes + len(junk_data_139)
                                 headers = {
-                                    "Authorization": OLIST_139_TOKEN, 
-                                    "File-Path": quote(m_target_full), 
-                                    "Content-Length": str(target_total_bytes_139), 
+                                    "Authorization": OLIST_139_TOKEN,
+                                    "File-Path": quote(m_target_full),
+                                    "Content-Length": str(target_total_bytes_139),
                                     "Content-Type": "application/octet-stream",
-                                    "As-Task": "true" 
+                                    "As-Task": "true"
                                 }
                                 await notify_steward_log(f"🕵️ [洗码触发-139] 正在对 `{video_name}` 注入随机特征码（关闭秒传），伪装提交139云端队列...")
                             else:
                                 junk_data_139 = b''
                                 target_total_bytes_139 = total_bytes
                                 if cached_sha256_139 is None:
-                                    cached_sha256_139 = await asyncio.get_running_loop().run_in_executor(None, calc_file_hash, video_path, "sha256")
+                                    try:
+                                        cached_sha256_139 = await asyncio.get_running_loop().run_in_executor(None, calc_file_hash, video_path, "sha256")
+                                    except OSError as io_e:
+                                        raise Direct139Error("local_io", f"5255前置计算SHA256读盘失败: {io_e}")
                                 headers = {
-                                    "Authorization": OLIST_139_TOKEN, 
-                                    "File-Path": quote(m_target_full), 
-                                    "Content-Length": str(target_total_bytes_139), 
+                                    "Authorization": OLIST_139_TOKEN,
+                                    "File-Path": quote(m_target_full),
+                                    "Content-Length": str(target_total_bytes_139),
                                     "Content-Type": "application/octet-stream",
                                     "As-Task": "true",
                                     "X-File-Sha256": cached_sha256_139
                                 }
                                 await notify_steward_log(f"🚚 [139战术/秒传模式] 正在提交 `{video_name}` 到云端上传队列 (SHA256: {cached_sha256_139[:8]}...)...")
-                            
+
                             last_touch_139 = time.time()
-                            with open(video_path, "rb") as f_upload:
-                                async def file_iter_139():
+                            try:
+                                f_upload = open(video_path, "rb")
+                            except OSError as io_e:
+                                raise Direct139Error("local_io", f"5255打开本地视频失败: {io_e}")
+                            with f_upload:
+                                async def file_iter_139(file_obj=f_upload):
                                     nonlocal last_touch_139
                                     chunk_size = 1024 * 1024
                                     while True:
-                                        chunk = f_upload.read(chunk_size)
-                                        if not chunk: 
+                                        try:
+                                            chunk = file_obj.read(chunk_size)
+                                        except OSError as io_e:
+                                            raise Direct139Error("local_io", f"5255读取本地视频失败: {io_e}")
+                                        if not chunk:
                                             if is_wash_139:
                                                 yield junk_data_139
                                             break
-                                        
                                         if time.time() - last_touch_139 > 600:
                                             last_touch_139 = time.time()
                                             try:
                                                 if os.path.exists(global_lock_path):
                                                     os.utime(global_lock_path, None)
                                             except: pass
-                                        
                                         yield chunk
-                                
-                                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=300.0, pool=None)) as h:
+
+                                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=300.0, pool=None), trust_env=False, proxy=None) as h:
                                     resp = await h.put(put_url, content=file_iter_139(), headers=headers)
-                            
+
                             if resp.status_code != 200:
                                 raise Exception(f"HTTP状态码异常: {resp.status_code}")
                             resp_data = resp.json()
@@ -2872,15 +3771,15 @@ async def main():
                         poll_fs_path = f"{m_target_full}.cas"
                         poll_parent_dir = os.path.dirname(poll_fs_path)
                         clear_done_url = f"{OLIST_139_URL}/api/admin/task/upload/clear_done"
-                        
+
                         cloud_start_time = time.time()
-                        
+
                         while True:
                             await asyncio.sleep(5.0)
                             task_in_undone = False
-                            
+
                             try:
-                                async with httpx.AsyncClient(timeout=10.0) as h:
+                                async with httpx.AsyncClient(timeout=10.0, trust_env=False, proxy=None) as h:
                                     undone_resp = await h.get(upload_undone_url, headers={"Authorization": OLIST_139_TOKEN})
                                     if undone_resp.status_code == 200 and undone_resp.json().get("code") == 200:
                                         tasks = undone_resp.json().get("data", [])
@@ -2889,16 +3788,16 @@ async def main():
                                                 task_in_undone = True
                                                 break
                             except: pass
-                                
+
                             if task_in_undone:
                                 if time.time() - cloud_start_time > 14400:
                                     raise Exception("139云端上传任务执行超时！")
                                 continue
-                                
+
                             cas_exists = False
-                            for check_idx in range(18): 
+                            for check_idx in range(18):
                                 try:
-                                    async with httpx.AsyncClient(timeout=10.0) as h:
+                                    async with httpx.AsyncClient(timeout=10.0, trust_env=False, proxy=None) as h:
                                         if check_idx % 3 == 0:
                                             try:
                                                 await h.post(poll_list_url, json={"path": poll_parent_dir, "refresh": True, "page": 1, "per_page": 0}, headers={"Authorization": OLIST_139_TOKEN, "Content-Type": "application/json"})
@@ -2907,9 +3806,9 @@ async def main():
                                         fs_data = fs_resp.json()
                                         if fs_data.get("code") == 200:
                                             cas_exists = True
-                                            break 
+                                            break
                                 except Exception: pass
-                                
+
                                 if not cas_exists and check_idx < 17:
                                     await notify_steward_log(f"🔄 [防误判等候] 任务已结束，等待云端目录数据同步中...({check_idx+1}/18)")
                                     await asyncio.sleep(10.0)
@@ -2917,35 +3816,52 @@ async def main():
                             if not cas_exists:
                                 raise Exception("上传任务已消失，且多次核验后139云端仍无CAS文件，判定任务彻底失败")
                             break
-                            
+
                         try:
-                            async with httpx.AsyncClient(timeout=5.0) as h:
+                            async with httpx.AsyncClient(timeout=5.0, trust_env=False, proxy=None) as h:
                                 await h.post(clear_done_url, headers={"Authorization": OLIST_139_TOKEN})
                         except: pass
 
                         os.makedirs(m_local_cas_dir, exist_ok=True)
-                        
+
                         success_msg_139 = f"<b>{video_name}</b><br>成功传至移动 139 备盘云端！"
                         bg_tasks.append(asyncio.create_task(send_push_notification("✅ 139备盘入库成功", success_msg_139)))
-                        
+
                         cas_139_ok = await bg_fetch_cas_task(
-                            cas_target_full=poll_fs_path, 
-                            final_cas_path=m_final_cas_path, 
-                            sub_path=m_sub_path, 
-                            cas_file_name=cas_file_name, 
-                            olist_url=OLIST_139_URL, 
-                            olist_token=OLIST_139_TOKEN, 
+                            cas_target_full=poll_fs_path,
+                            final_cas_path=m_final_cas_path,
+                            sub_path=m_sub_path,
+                            cas_file_name=cas_file_name,
+                            olist_url=OLIST_139_URL,
+                            olist_token=OLIST_139_TOKEN,
                             disk_name="139"
                         )
                         if not cas_139_ok:
                             return False
-                        
+
                         await trigger_strm_sync("139", m_target_dir)
                         await notify_steward_log(f"✅ [139战术完毕] `{video_name}` 特征码拉取成功！")
-                        
+
                         return True
-                        
+
+                    except Direct139Error as e139:
+                        if e139.kind == "local_io":
+                            await notify_steward_log(f"❌ [139本地文件不可读·熔断] `{video_name}` ({str(e139)[:120]})，停止无意义重试，保留记录供排查！", level="ERROR")
+                            return False
+                        retry_count += 1
+                        if retry_count >= 4:
+                            err_msg_139 = f"<b>{video_name}</b><br>139备盘经过 4 次尝试依旧崩溃！"
+                            await notify_steward_log(f"❌ [139彻底挂起] {err_msg_139}", level="ERROR")
+                            bg_tasks.append(asyncio.create_task(send_push_notification("🚨 139备盘入库彻底失败", err_msg_139)))
+                            return False
+                        delay = 120 if retry_count == 1 else (300 if retry_count == 2 else 480)
+                        await notify_steward_log(f"⚠️ [139上传重试] `{video_name}` 报错: {str(e139)[:100]}, 等待 {delay}s ({retry_count}/3)", level="WARNING")
+                        await asyncio.sleep(delay)
+
                     except Exception as e:
+                        if _classify_139_error(e) == "local_io":
+                            await notify_steward_log(f"❌ [139本地文件不可读·熔断] `{video_name}` ({str(e)[:120]})，停止无意义重试，保留记录供排查！", level="ERROR")
+                            return False
                         retry_count += 1
                         if retry_count >= 4:
                             err_msg_139 = f"<b>{video_name}</b><br>139备盘经过 4 次尝试依旧崩溃！"
@@ -2977,10 +3893,17 @@ async def main():
         # ========================================================
         if all_189_cas_ok and all_139_cas_ok:
             remove_task_history(torrent_name, recorded_save_path)
+            if save_path != recorded_save_path:
+                remove_task_history(torrent_name, save_path)
             await notify_steward_log(f"🧹 [记录核销] `{torrent_name}` 所有 CAS 均已落盘，已从待重推历史列表中清除！")
         else:
             await notify_steward_log(f"📌 [记录保留] `{torrent_name}` 存在未完成的上传或 CAS 拉取，已保留在 task_history.json 供随时重推！", level="WARNING")
 
+    except Exception as main_err:
+        main_crashed = True
+        tb_last = traceback.format_exc().strip().splitlines()
+        tb_brief = " | ".join(tb_last[-3:]) if tb_last else str(main_err)
+        await notify_steward_log(f"💥 [任务异常中断] `{torrent_name}` 未捕获异常 ({type(main_err).__name__}: {main_err}) [{tb_brief[:220]}]", level="ERROR")
     finally:
         if bg_tasks:
             try:
@@ -2989,7 +3912,8 @@ async def main():
         was_held = lock_held
         release_global_lock(close_fd=True)
         if was_held:
-            await notify_steward_log(f"🔓 [排队释放] 当前任务执行完毕，释放通道供下一个任务进入！")
+            end_desc = "当前任务异常退出，已释放通道供下一个任务进入！" if main_crashed else "当前任务执行完毕，释放通道供下一个任务进入！"
+            await notify_steward_log(f"🔓 [排队释放] {end_desc}")
 
 if __name__ == "__main__":
     asyncio.run(main())

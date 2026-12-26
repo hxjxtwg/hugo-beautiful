@@ -310,7 +310,7 @@ def get_tmdb_info(keyword):
             info["cn_name"] = top.get("name") or top.get("title", "")
             
             url_en = f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}?api_key={TMDB_API_KEY}&language=en-US"
-            res_en = requests.get(url_en, timeout=5).json()
+            res_en = requests.get(url_en, timeout=5, proxies=LOCAL_PROXIES).json()
             info["en_name"] = res_en.get("name") or res_en.get("title") or top.get("original_name") or ""
             
             return info
@@ -481,6 +481,215 @@ def reload_globals():
 
 # 脚本启动时立即执行一次全量覆盖
 reload_globals()
+
+# ==========================================
+# 🛡️ 分类前缀自动兜底 + 统一 Emby 防抖刷新 + 并发防冲突锁
+# ==========================================
+_dropbox_lock = threading.Lock()
+_sync139_lock = threading.Lock()
+
+
+def match_cat_key(cat_key):
+    """精确命中 CAT_ROUTER；未命中时自动剥离末尾 4 位年月数字(如 华语剧2702 -> 华语剧)回退匹配"""
+    if not cat_key:
+        return None
+    ck = str(cat_key).strip()
+    if ck in CAT_ROUTER:
+        return ck
+    stripped = re.sub(r'[_\-\s]*\d{4}$', '', ck).strip()
+    if stripped and stripped in CAT_ROUTER:
+        return stripped
+    return None
+
+def resolve_cat_router(category_key, rel_path="", default_pair=("电视剧", "0-电视剧")):
+    """先精确查字典 -> 再剥离末尾4位数字兜底 -> 再按路径关键字(长词优先)匹配 -> 默认兜底"""
+    matched_k = match_cat_key(category_key)
+    if matched_k:
+        pair = CAT_ROUTER[matched_k]
+        return pair[0], (pair[1] if len(pair) > 1 else "")
+    if rel_path:
+        for cat_k in sorted(CAT_ROUTER.keys(), key=len, reverse=True):
+            if cat_k and cat_k in rel_path:
+                pair = CAT_ROUTER[cat_k]
+                return pair[0], (pair[1] if len(pair) > 1 else "")
+    return default_pair[0], default_pair[1]
+
+
+_EMBY_FOLDER_MAP = [
+    ("/storage/emulated/0/Download/cas_strm/电视剧/0-电视剧", "26376"),
+    ("/storage/emulated/0/Download/cas_strm/电视剧/1-电视剧", "27048"),
+    ("/storage/emulated/0/Download/cas_strm/电视剧/2-电视剧", "48444"),
+    ("/storage/emulated/0/Download/cas_strm/短剧", "60079"),
+    ("/storage/emulated/0/Download/cas_strm/电影/0-电影", "27347"),
+    ("/storage/emulated/0/Download/cas_strm/电影/1-电影", "27530"),
+    ("/storage/emulated/0/Download/cas_strm/电影/2-电影", "64413"),
+    ("/storage/emulated/0/Download/cas_strm/动漫/0-动漫", "28965"),
+    ("/storage/emulated/0/Download/cas_strm/动漫/1-动漫", "81181"),
+    ("/storage/emulated/0/Download/cas_strm/纪录片", "42099"),
+    ("/storage/emulated/0/Download/cas_strm/综艺", "64396"),
+    ("/storage/emulated/0/Download/cas_strm/演唱会", "49317"),
+    ("/storage/emulated/0/Download/139_strm/电视剧/0-电视剧", "142560"),
+    ("/storage/emulated/0/Download/139_strm/短剧", "99557"),
+    ("/storage/emulated/0/Download/139_strm/电视剧/1-电视剧", "215759"),
+    ("/storage/emulated/0/Download/139_strm/电视剧/2-电视剧", "215652"),
+    ("/storage/emulated/0/Download/139_strm/电影/0-电影", "176392"),
+    ("/storage/emulated/0/Download/139_strm/电影/1-电影", "176393"),
+    ("/storage/emulated/0/Download/139_strm/动漫/0-动漫", "142611"),
+    ("/storage/emulated/0/Download/cas_strm_pool/电视剧", "232823"),
+    ("/storage/emulated/0/Download/cas_strm_pool/电影", "232825"),
+]
+_EMBY_REFRESH_LOG = "/data/data/com.termux/files/home/refresh_log.txt"
+_emby_refresh_cond = threading.Condition()
+_emby_refresh_pending = {}   # {norm_path: (fire_ts, tag)}
+_emby_refresh_cooldown = {}  # {item_id: last_fire_ts}
+_emby_refresh_worker_started = False
+
+def _append_emby_refresh_log(msg):
+    try:
+        if os.path.exists(_EMBY_REFRESH_LOG) and os.path.getsize(_EMBY_REFRESH_LOG) > 262144:
+            with open(_EMBY_REFRESH_LOG, "r", encoding="utf-8", errors="ignore") as rf:
+                tail_lines = rf.readlines()[-1000:]
+            tmp_p = f"{_EMBY_REFRESH_LOG}.tmp.{os.getpid()}"
+            with open(tmp_p, "w", encoding="utf-8") as wf:
+                wf.writelines(tail_lines)
+            os.replace(tmp_p, _EMBY_REFRESH_LOG)
+        with open(_EMBY_REFRESH_LOG, "a", encoding="utf-8") as af:
+            af.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} - {msg}\n")
+    except Exception:
+        pass
+
+def _execute_emby_refresh_in_process(norm_path, tag, emby_url, api_key):
+    """进程内直调 Emby API 极速刷新：0 子进程、0 僵尸进程、单线程串行防并发炸内存"""
+    _append_emby_refresh_log(f"收到刷新指令({tag})，路径: {norm_path}")
+
+    def _trigger_id(item_id, cooldown_sec):
+        now = time.time()
+        last_ts = _emby_refresh_cooldown.get(item_id, 0)
+        if now - last_ts < cooldown_sec:
+            _append_emby_refresh_log(f"防抖跳过 ItemId={item_id} (冷却 {cooldown_sec}s 内)")
+            return True
+        _emby_refresh_cooldown[item_id] = now
+        ref_url = (
+            f"{emby_url}/emby/Items/{item_id}/Refresh"
+            f"?Recursive=true&ImageRefreshMode=Default&MetadataRefreshMode=Default"
+            f"&ReplaceAllImages=false&ReplaceAllMetadata=false&api_key={api_key}"
+        )
+        r = requests.post(ref_url, timeout=8)
+        _append_emby_refresh_log(f"Emby极速刷新 ItemId={item_id} -> HTTP {r.status_code}")
+        logger.info(f"⚡ [{tag}] Emby 进程内极速刷新 ItemId={item_id} (HTTP {r.status_code}): {norm_path}")
+        return r.status_code in (200, 204)
+
+    base_name = os.path.basename(norm_path)
+    if base_name.lower().startswith("season ") or base_name.lower() == "specials":
+        show_path = os.path.dirname(norm_path)
+    else:
+        show_path = norm_path
+
+    # 1. 已入库剧集/电影：直接查单剧 ItemId 刷新
+    try:
+        q_url = f"{emby_url}/emby/Items"
+        r_q = requests.get(
+            q_url,
+            params={"Recursive": "true", "Path": show_path, "Fields": "Id", "api_key": api_key},
+            timeout=6
+        )
+        if r_q.status_code == 200:
+            items = (r_q.json() or {}).get("Items") or []
+            if items and items[0].get("Id"):
+                if _trigger_id(str(items[0]["Id"]), cooldown_sec=4):
+                    return
+    except Exception as e:
+        _append_emby_refresh_log(f"查询单剧ID跳过: {e}")
+
+    # 2. 新剧首次入库：按媒体库 FolderId 刷新（15s 冷却合并同库新剧）
+    for prefix, folder_id in sorted(_EMBY_FOLDER_MAP, key=lambda x: len(x[0]), reverse=True):
+        if norm_path == prefix or norm_path.startswith(prefix + "/"):
+            try:
+                if _trigger_id(folder_id, cooldown_sec=15):
+                    return
+            except Exception as e:
+                logger.warning(f"⚠️ [{tag}] FolderId={folder_id} 刷新异常: {e}")
+                return
+
+    # 3. 兜底：未在映射表中的新路径走 /Library/Media/Updated
+    try:
+        fb_url = f"{emby_url}/Library/Media/Updated?api_key={api_key}"
+        requests.post(fb_url, json={"Updates": [{"Path": norm_path, "UpdateType": "Created"}]}, timeout=8)
+        _append_emby_refresh_log(f"兜底触发 /Library/Media/Updated: {norm_path}")
+        logger.info(f"⚡ [{tag}] 兜底触发 Emby 刷新: {norm_path}")
+    except Exception as e:
+        logger.warning(f"⚠️ [{tag}] 兜底刷新 Emby 失败 ({norm_path}): {e}")
+
+def _emby_refresh_worker_loop():
+    while True:
+        item = None
+        with _emby_refresh_cond:
+            while not _emby_refresh_pending:
+                _emby_refresh_cond.wait()
+            now = time.time()
+            next_path, (next_ts, next_tag) = min(_emby_refresh_pending.items(), key=lambda kv: kv[1][0])
+            wait_sec = next_ts - now
+            if wait_sec > 0:
+                _emby_refresh_cond.wait(timeout=wait_sec)
+                continue
+            _emby_refresh_pending.pop(next_path, None)
+            item = (next_path, next_tag)
+        if item:
+            norm_path, tag = item
+            try:
+                s_cfg = load_json(SETTINGS_FILE)
+                emby_url = str(s_cfg.get("emby_url") or "http://127.0.0.1:8096").strip().rstrip("/")
+                api_key = str(s_cfg.get("emby_api_key") or "751c095055f8493d8e63eb755369b9aa").strip()
+                _execute_emby_refresh_in_process(norm_path, tag, emby_url, api_key)
+            except Exception as e:
+                logger.error(f"❌ [{tag}] 进程内刷新 Emby 异常 ({norm_path}): {e}")
+            time.sleep(1.5)
+
+def schedule_emby_refresh(target_path, delay_sec=3.0, tag="聚合刷新"):
+    """单线程串行防抖调度器：0 子进程、防并发齐射炸内存与 Android 32 进程限制"""
+    global _emby_refresh_worker_started
+    norm_path = str(target_path or "").strip().replace("\\", "/").rstrip("/")
+    if not norm_path:
+        return
+    fire_ts = time.time() + max(0.5, float(delay_sec))
+    with _emby_refresh_cond:
+        _emby_refresh_pending[norm_path] = (fire_ts, tag)
+        if not _emby_refresh_worker_started:
+            _emby_refresh_worker_started = True
+            threading.Thread(target=_emby_refresh_worker_loop, daemon=True, name="emby_refresh_worker").start()
+        _emby_refresh_cond.notify()
+
+def _is_syncthing_tmp_name(fname):
+    low = str(fname or "").lower()
+    return low.endswith(".tmp") and (low.startswith(".syncthing.") or low.startswith("~syncthing~"))
+
+def _has_syncthing_tmp(target_path):
+    try:
+        if os.path.isdir(target_path):
+            for _, _, files in os.walk(target_path):
+                if any(_is_syncthing_tmp_name(f) for f in files):
+                    return True
+        else:
+            parent_dir = os.path.dirname(target_path)
+            if parent_dir and os.path.isdir(parent_dir):
+                return any(_is_syncthing_tmp_name(f) for f in os.listdir(parent_dir))
+    except Exception:
+        pass
+    return False
+
+def _wait_syncthing_settled(target_path, max_wait=15.0):
+    """若目标目录存在 Syncthing 同步中的临时文件，等待其落盘（最多 max_wait 秒）；无临时文件则 0 延迟"""
+    waited = False
+    deadline = time.time() + max_wait
+    while _has_syncthing_tmp(target_path):
+        if not waited:
+            logger.info(f"⏳ [Syncthing等待] 检测到同目录仍有临时文件同步中，等待落盘: {target_path}")
+            waited = True
+        if time.time() >= deadline:
+            logger.warning(f"⚠️ [Syncthing等待] 超过 {int(max_wait)}s 仍有临时文件未结束，继续处理已就绪文件: {target_path}")
+            break
+        time.sleep(1.0)
+    return waited
 
 if not os.path.exists(SETTINGS_FILE):
     save_json(SETTINGS_FILE, {"auto_scan_cas": False, "auto_check_subs": True})
@@ -1124,16 +1333,8 @@ def process_139_pipeline():
                                         current_ym = ym_match.group(1)
                                         break
                                         
-                        # --------- CAT_ROUTER 基建分层翻译 ---------
-                        b_large, b_sub = "未分类", "0-未分类"
-                        if category_key and category_key in CAT_ROUTER:
-                            b_large, b_sub = CAT_ROUTER[category_key]
-                        else:
-                            for cat_k, (l, sub) in CAT_ROUTER.items():
-                                if cat_k in rel_path_strm:
-                                    b_large, b_sub = l, sub
-                                    break
-                            if b_large == "未分类": b_large, b_sub = "电视剧", "0-电视剧"
+                        # --------- CAT_ROUTER 基建分层翻译 (支持年月后缀自动兜底) ---------
+                        b_large, b_sub = resolve_cat_router(category_key, rel_path_strm)
                             
                         # --------- STRM 树状目录拼装 ---------
                         virtual_cloud_path = f"{DIR_CAS_ROOT}/{b_large}/{b_sub}/{current_ym}/{show_folder_name}".replace("//", "/")
@@ -1214,21 +1415,8 @@ def process_139_pipeline():
         except: pass
     
     if strm_dirs_to_refresh:
-        try:
-            s = load_json(SETTINGS_FILE)
-            bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-            refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-            
-            def delayed_139_refresh(dirs):
-                time.sleep(5.0)
-                for d in dirs:
-                    subprocess.Popen([bash_path, refresh_sh, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                    logger.info(f"⚡ [139聚合刷新] 已精准下发 Emby 刷新指令: {d}")
-                    time.sleep(1.0) 
-                    
-            threading.Thread(target=delayed_139_refresh, args=(strm_dirs_to_refresh,)).start()
-        except Exception as e:
-            logger.error(f"❌ [139加工] 唤醒 Emby 刷新异常: {e}")
+        for d in strm_dirs_to_refresh:
+            schedule_emby_refresh(d, delay_sec=3.0, tag="139聚合刷新")
 
 # ==========================================
 # 🌟 独立新增的 CAS 收割模块 (终极暴力认亲 + 缓存阵列极速批次版)
@@ -1248,6 +1436,8 @@ def process_cas_via_olist_api(specific_dir=None):
     # --- SQLite3 毫秒级本地高速引擎 ---
     db_path = os.path.join(DB_DIR, "harvest_ledger.db")
     conn = sqlite3.connect(db_path, timeout=60.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     cursor = conn.cursor()
     cursor.execute('CREATE TABLE IF NOT EXISTS ledger (filename TEXT PRIMARY KEY)')
     
@@ -1354,8 +1544,9 @@ def process_cas_via_olist_api(specific_dir=None):
         
         category_key = None
         show_folder_name = parts[0] if parts else "未分类手动入库"
-        if len(parts) > 1 and parts[0] in CAT_ROUTER:
-            category_key, show_folder_name = parts[0], parts[1]
+        matched_part0 = match_cat_key(parts[0]) if len(parts) > 1 else None
+        if len(parts) > 1 and matched_part0:
+            category_key, show_folder_name = matched_part0, parts[1]
         elif "#" in show_folder_name:
             for cat in CAT_ROUTER.keys():
                 if f"#{cat}" in show_folder_name:
@@ -1575,17 +1766,8 @@ def process_cas_via_olist_api(specific_dir=None):
                 pass
                 
         if strm_dirs_to_refresh:
-            bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-            refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-            
-            def delayed_harvest_refresh(dirs):
-                time.sleep(10.0)
-                for d in dirs:
-                    subprocess.Popen([bash_path, refresh_sh, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                    logger.info(f"⚡ [收割聚合刷新] 已精确唤醒 Emby 局部更新: {d}")
-                    time.sleep(1.0)
-                    
-            threading.Thread(target=delayed_harvest_refresh, args=(strm_dirs_to_refresh,)).start()
+            for d in strm_dirs_to_refresh:
+                schedule_emby_refresh(d, delay_sec=8.0, tag="收割聚合刷新")
                 
     return processed_names
 
@@ -1813,29 +1995,21 @@ def check_subscriptions(client_obj, force_target_id=None, is_first_run=False, ig
             time.sleep(1) 
             
         if strm_dirs_to_refresh:
-            def delayed_sub_refresh(dirs):
-                time.sleep(10.0)
-                for d in dirs:
-                    subprocess.Popen([bash_path, refresh_sh, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                    logger.info(f"⚡ [订阅聚合刷新] 已精确唤醒 Emby 局部更新: {d}")
-                    time.sleep(1.0)
-            threading.Thread(target=delayed_sub_refresh, args=(strm_dirs_to_refresh,)).start()
+            for d in strm_dirs_to_refresh:
+                schedule_emby_refresh(d, delay_sec=8.0, tag="订阅聚合刷新")
         
     for p in global_emby_paths:
-        try:
-            s = load_json(SETTINGS_FILE)
-            bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-            refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-            subprocess.Popen([bash_path, refresh_sh, p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            logger.info(f"⚡ [脚本] 成功唤醒原生 Emby 刷新: {p}")
-            notifier.send_message(f"✅ Emby刷新指令已下发: {p}")
-        except: pass
-        time.sleep(2)
+        schedule_emby_refresh(p, delay_sec=3.0, tag="订阅刷新")
+        notifier.send_message(f"✅ Emby刷新指令已下发: {p}")
 
 # ==========================================
 # 📦 本地投递箱极速雷达 (全新独立模块，不干扰云端收割)
 # ==========================================
 def scan_local_dropbox(specific_dir=None):
+    with _dropbox_lock:
+        return _scan_local_dropbox_locked(specific_dir)
+
+def _scan_local_dropbox_locked(specific_dir=None):
     s = load_json(SETTINGS_FILE)
     dropbox_dir = s.get("local_dropbox_dir", DEFAULT_LOCAL_DROPBOX)
     local_strm_dir = s.get("local_strm_dir", DEFAULT_LOCAL_STRM)
@@ -1845,6 +2019,8 @@ def scan_local_dropbox(specific_dir=None):
 
     db_path = os.path.join(DB_DIR, "monitor_history.db")
     conn = sqlite3.connect(db_path, timeout=60.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     cursor = conn.cursor()
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS history (
@@ -1891,7 +2067,14 @@ def scan_local_dropbox(specific_dir=None):
                             cas_files.append(os.path.join(root, f).replace("\\", "/"))
             
             if cas_files:
-                time.sleep(3.0) 
+                waited = _wait_syncthing_settled(scan_target, max_wait=15.0)
+                if waited and os.path.isdir(scan_target):
+                    cas_files = []
+                    for root, dirs, files in os.walk(scan_target):
+                        for f in files:
+                            if f.lower().endswith('.cas'):
+                                cas_files.append(os.path.join(root, f).replace("\\", "/"))
+                time.sleep(0.5)
                 break
             time.sleep(1.0) 
     else:
@@ -1962,15 +2145,7 @@ def scan_local_dropbox(specific_dir=None):
                             current_ym = ym_match.group(1)
                             break
 
-            b_large, b_sub = "未分类", "0-未分类"
-            if category_key and category_key in CAT_ROUTER:
-                b_large, b_sub = CAT_ROUTER[category_key]
-            else:
-                for cat_k, (l, s) in CAT_ROUTER.items():
-                    if cat_k in rel_path:
-                        b_large, b_sub = l, s
-                        break
-                if b_large == "未分类": b_large, b_sub = "电视剧", "0-电视剧"
+            b_large, b_sub = resolve_cat_router(category_key, rel_path)
 
             virtual_cloud_path = f"{DIR_CAS_ROOT}/{b_large}/{b_sub}/{current_ym}/{show_folder_name}".replace("//", "/")
             
@@ -2059,16 +2234,9 @@ def scan_local_dropbox(specific_dir=None):
     conn.close() 
 
     if updated_dirs:
-        logger.info(f"🎬 投递箱批量生成完毕，开始聚合局部刷新 (共 {len(updated_dirs)} 个目录)")
-        s = load_json(SETTINGS_FILE)
-        bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-        refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
+        logger.info(f"🎬 投递箱批量生成完毕，已提交 Emby 聚合防抖刷新队列 (共 {len(updated_dirs)} 个目录)")
         for d in updated_dirs:
-            try:
-                subprocess.Popen([bash_path, refresh_sh, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                logger.info(f"✅ [聚合刷新] 已精准触发单剧目录刷新: {d}")
-                time.sleep(0.5)
-            except: pass
+            schedule_emby_refresh(d, delay_sec=3.0, tag="投递箱聚合刷新")
 
 def main_control_loop(client_obj):
     offset = 0
@@ -2617,18 +2785,8 @@ def main_control_loop(client_obj):
                                 notifier.send_message(f"🎯 成功锁定 {len(target_paths)} 个目标并执行规则核对：\n{msg_list}")
 
                                 if refresh_dirs:
-                                    s = load_json(SETTINGS_FILE)
-                                    bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-                                    refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-                                    
-                                    def delayed_manual_139_refresh(dirs_to_refresh):
-                                        time.sleep(15.0)
-                                        for r_dir in dirs_to_refresh:
-                                            try:
-                                                subprocess.Popen([bash_path, refresh_sh, r_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                                            except: pass
-                                            time.sleep(1.0)
-                                    threading.Thread(target=delayed_manual_139_refresh, args=(refresh_dirs,)).start()
+                                    for r_dir in refresh_dirs:
+                                        schedule_emby_refresh(r_dir, delay_sec=3.0, tag="139手动同步刷新")
                             threading.Thread(target=bg_sync_139).start()
                             continue
 
@@ -3268,10 +3426,7 @@ def main_control_loop(client_obj):
                                                 notifier.send_message(f"❌ 管家同步无响应: {e}")
                                         else:
                                             try:
-                                                s = load_json(SETTINGS_FILE)
-                                                bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-                                                refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-                                                subprocess.Popen([bash_path, refresh_sh, openlist_p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                                schedule_emby_refresh(openlist_p, delay_sec=2.0, tag="手动入库刷新")
                                                 notifier.send_message(f"✅ 缓存已刷，原生Emby拉取成功: {openlist_p}")
                                             except: pass
                                         
@@ -3316,10 +3471,7 @@ def main_control_loop(client_obj):
                                             except: pass
                                         else:
                                             try:
-                                                s = load_json(SETTINGS_FILE)
-                                                bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-                                                refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-                                                subprocess.Popen([bash_path, refresh_sh, rp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                                schedule_emby_refresh(rp, delay_sec=2.0, tag="全局雷达刷新")
                                             except: pass
                                         
                                     notifier.send_message(f"✅ 全区最高指令已下发！安全触发并双轨刷新了 {len(scan_roots)} 个雷达基点。")
@@ -3387,10 +3539,7 @@ def main_control_loop(client_obj):
                                                 notifier.send_message(f"❌ 管家同步无响应: {e}")
                                         else:
                                             try: 
-                                                s = load_json(SETTINGS_FILE)
-                                                bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-                                                refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-                                                subprocess.Popen([bash_path, refresh_sh, openlist_target_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                                schedule_emby_refresh(openlist_target_path, delay_sec=2.0, tag="补档刷新")
                                                 notifier.send_message(f"✅ Emby刷新指令已下发: {openlist_target_path}")
                                             except: pass
                                     else:
@@ -3446,10 +3595,7 @@ def main_control_loop(client_obj):
                                                         notifier.send_message(f"❌ 管家同步无响应: {e}")
                                                 else:
                                                     try:
-                                                        s = load_json(SETTINGS_FILE)
-                                                        bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-                                                        refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-                                                        subprocess.Popen([bash_path, refresh_sh, openlist_target_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                                        schedule_emby_refresh(openlist_target_path, delay_sec=2.0, tag="补档刷新")
                                                         notifier.send_message(f"✅ Emby刷新指令已下发: {openlist_target_path}")
                                                     except: pass
                                         else:
@@ -3788,14 +3934,9 @@ def scan_139_library(force=False):
         except: pass
             
     if refresh_dirs:
-        logger.info(f"✨ [139全域扫荡] 发现增量变动，共更新 {len(refresh_dirs)} 个目录，准备刷新 Emby...")
-        bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-        refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
+        logger.info(f"✨ [139全域扫荡] 发现增量变动，共更新 {len(refresh_dirs)} 个目录，已提交防抖刷新队列...")
         for d in refresh_dirs:
-            try:
-                subprocess.Popen([bash_path, refresh_sh, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                time.sleep(0.5)
-            except: pass
+            schedule_emby_refresh(d, delay_sec=3.0, tag="139全域扫荡")
                 
     return len(refresh_dirs)
     
@@ -3825,11 +3966,9 @@ def trigger():
                 logger.error(f"❌ [外部189投递] 呼叫 5000 异常: {e}")
             
             try:
-                time.sleep(15.0)
-                strm_sub_dir = target_dir.replace(DEFAULT_LOCAL_DROPBOX, "").strip("/") 
+                strm_sub_dir = target_dir.replace(DEFAULT_LOCAL_DROPBOX, "").strip("/")
                 real_strm_path = os.path.join(s.get("local_strm_dir", DEFAULT_LOCAL_STRM), strm_sub_dir).replace("\\", "/")
-                subprocess.Popen([s.get("bash_path", DEFAULT_BASH_PATH), s.get("refresh_sh_path", DEFAULT_REFRESH_SH), real_strm_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                logger.info(f"⚡ [外部189投递] 已精准下发 Emby 刷新指令: {real_strm_path}")
+                schedule_emby_refresh(real_strm_path, delay_sec=8.0, tag="外部189投递")
             except: pass
                 
         threading.Thread(target=handle_external).start()
@@ -3841,6 +3980,10 @@ def trigger():
 # 🌟 139 专属智能翻译引擎 (189 级雷达复刻版)
 # ==========================================
 def sync_139_to_smart_strm(target_dir, force_rebuild=False, is_webhook=False):
+    with _sync139_lock:
+        return _sync_139_to_smart_strm_locked(target_dir, force_rebuild=force_rebuild, is_webhook=is_webhook)
+
+def _sync_139_to_smart_strm_locked(target_dir, force_rebuild=False, is_webhook=False):
     try:
         s = load_json(SETTINGS_FILE)
         strm_mode_139 = s.get("139_strm_mode", "mode_a_139")
@@ -3848,6 +3991,8 @@ def sync_139_to_smart_strm(target_dir, force_rebuild=False, is_webhook=False):
         
         db_path = os.path.join(os.path.dirname(SETTINGS_FILE), "139_monitor_history.db")
         conn = sqlite3.connect(db_path, timeout=60.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         cursor = conn.cursor()
         cursor.execute('''CREATE TABLE IF NOT EXISTS history (file_path TEXT PRIMARY KEY, mtime REAL, file_size INTEGER)''')
         
@@ -3885,13 +4030,7 @@ def sync_139_to_smart_strm(target_dir, force_rebuild=False, is_webhook=False):
                     ym_match = re.search(r'/(\d{6})$', root.replace('\\', '/'))
                     if ym_match: current_ym = ym_match.group(1); break
                         
-        b_large, b_sub = "未分类", "0-未分类"
-        if category_key and category_key in CAT_ROUTER:
-            b_large, b_sub = CAT_ROUTER[category_key]
-        else:
-            for cat_k, (l, sub) in CAT_ROUTER.items():
-                if cat_k in rel_path: b_large, b_sub = l, sub; break
-            if b_large == "未分类": b_large, b_sub = "电视剧", "0-电视剧"
+        b_large, b_sub = resolve_cat_router(category_key, rel_path)
             
         virtual_cloud_path = f"{DIR_CAS_ROOT}/{b_large}/{b_sub}/{current_ym}/{show_folder_name}".replace("//", "/")
         if b_large in ["电视剧", "动漫", "短剧"]: virtual_cloud_path = f"{virtual_cloud_path}/Season {local_season_num}"
@@ -3984,7 +4123,22 @@ def sync_139_to_smart_strm(target_dir, force_rebuild=False, is_webhook=False):
                                 cursor.execute("INSERT OR REPLACE INTO history (file_path, mtime, file_size) VALUES (?, ?, ?)", (loc_f_path, l_stat.st_mtime, l_stat.st_size))
                                 has_new = True
                     if has_new:
-                        time.sleep(3.0)
+                        waited = _wait_syncthing_settled(local_dir, max_wait=15.0)
+                        if waited and os.path.exists(local_dir) and os.path.isdir(local_dir):
+                            for f in os.listdir(local_dir):
+                                if f in files_to_process or not any(f.lower().endswith(ext) for ext in ['.cas', '.iso']):
+                                    continue
+                                loc_f_path = os.path.join(local_dir, f).replace("\\", "/")
+                                l_stat = os.stat(loc_f_path)
+                                base_clean_name = f[:-4] if f.lower().endswith('.cas') else f
+                                strm_n = base_clean_name + ".strm" if strm_mode_139 == "both_139" else (base_clean_name + "-139B.strm" if strm_mode_139 == "mode_b_139" else base_clean_name + "-139A.strm")
+                                target_strm_path = os.path.join(t_strm_dir, strm_n).replace("\\", "/")
+                                cursor.execute("SELECT mtime, file_size FROM history WHERE file_path = ?", (loc_f_path,))
+                                record = cursor.fetchone()
+                                if force_rebuild or not record or record[0] != l_stat.st_mtime or record[1] != l_stat.st_size or not os.path.exists(target_strm_path):
+                                    files_to_process.append(f)
+                                    cursor.execute("INSERT OR REPLACE INTO history (file_path, mtime, file_size) VALUES (?, ?, ?)", (loc_f_path, l_stat.st_mtime, l_stat.st_size))
+                        time.sleep(0.5)
                         break
                     time.sleep(1.0)
             else:
@@ -4071,13 +4225,7 @@ def trigger_139():
                 t_strm_dir = sync_139_to_smart_strm(target_dir, is_webhook=True)
                 
                 if t_strm_dir:
-                    s = load_json(SETTINGS_FILE)
-                    bash_path = s.get("bash_path", DEFAULT_BASH_PATH)
-                    refresh_sh = s.get("refresh_sh_path", DEFAULT_REFRESH_SH)
-                    
-                    time.sleep(5.0)
-                    subprocess.Popen([bash_path, refresh_sh, t_strm_dir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                    logger.info(f"⚡ [外部139投递] 任务完成，已精准下发 Emby 刷新指令: {t_strm_dir}")
+                    schedule_emby_refresh(t_strm_dir, delay_sec=3.0, tag="外部139投递")
                     
             except Exception as e:
                 logger.error(f"❌ [外部139投递] 后台线程发生致命崩溃: {e}")

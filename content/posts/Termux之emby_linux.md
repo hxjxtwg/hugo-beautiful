@@ -215,6 +215,9 @@ proot-distro login ubuntu
 ```
 wget https://github.com/MediaBrowser/Emby.Releases/releases/download/4.9.3.0/emby-server-deb_4.9.3.0_arm64.deb
 ```
+```
+wget https://github.com/MediaBrowser/Emby.Releases/releases/download/4.10.3.0/emby-server-deb_4.10.3.0_arm64.deb
+```
 3.暴力覆盖安装
 ```
 dpkg -i emby-server-deb_4.9.3.0_arm64.deb
@@ -229,6 +232,19 @@ rm /var/lib/dpkg/info/emby-server.postinst
 ```
 dpkg --configure emby-server
 ```
+或者
+```
+sed -i 's/\bsystemctl\b/true/g' /var/lib/dpkg/info/emby-server.postinst
+dpkg --configure -a
+```
+验证方式：命令无报错退出；再执行 dpkg -l emby-server，开头的包状态从 iF 变成 ii，版本号显示 4.10.3.0 即表示修复成功。
+
+删除下载的 .deb 安装包（可以删）
+```
+rm -f ~/emby-server-deb_4.10.3.0_arm64.deb
+```
+验证方式：执行 ls -lh ~，确认列表中不再有该 .deb 文件。
+
 5.直接重启你原来的 PM2 进程就行
 ```
 pm2 restart emby_linux
@@ -323,3 +339,39 @@ chmod +x ~/start_emby.sh
 pm2 start ~/start_emby.sh --name "emby"
 pm2 save --force
 ```
+
+### 四、清理刮削缓存
+方式一：一键清全部刮削缓存（最省事，推荐）
+
+直接清掉所有外部接口缓存（httpclient、tmdb、tvdb）并重启 Emby，不影响 cache/images 里的缩略图缓存：
+
+1.在 Termux 中执行清理并重启
+
+```
+proot-distro login ubuntu -- bash -c 'rm -rf /var/lib/emby/cache/httpclient/* /var/lib/emby/cache/tmdb-*/* /var/lib/emby/cache/tvdb/*' && pm2 restart emby_linux
+```
+验证方式：命令执行完毕后终端显示 emby_linux 状态为 online，且执行 proot-distro login ubuntu -- ls /var/lib/emby/cache/httpclient 输出为空。
+
+2.在 Emby 网页端重新拉取缺图剧集
+打开缺图的剧集页面 → 点 ... → 刷新元数据 → 选择 替换所有元数据，并勾选 替换现有图像 后点击刷新。
+验证方式：等待右上角或后台刷新进度结束，刷新网页，确认剧集主海报及单集缩略图正常显示。
+
+方式二：只清理某一部剧的缓存（精准清理）
+
+如果只想针对单部刚开播的新剧清缓存，把下面命令里的 剧名关键词（例如 平行之境）替换掉即可：
+
+1.按剧名关键词删除对应缓存并重启
+```
+proot-distro login ubuntu -- bash -c 'grep -rla "剧名关键词" /var/lib/emby/cache/httpclient/ 2>/dev/null | xargs -r rm -f' && pm2 restart emby_linux
+```
+如果还知道该剧的 TMDB ID（比如 346619），可以顺手删掉对应的 tmdb-tv 目录：
+```
+proot-distro login ubuntu -- rm -rf /var/lib/emby/cache/tmdb-tv/346619 && pm2 restart emby_linux
+```
+验证方式：再次运行 proot-distro login ubuntu -- grep -rla "剧名关键词" /var/lib/emby/cache/httpclient/ 确认无输出，且 pm2 status 显示 emby_linux 为 online。
+
+2.在 Emby 网页端刷新该剧
+同样对这部剧执行 刷新元数据（替换所有元数据 + 替换现有图像）。
+验证方式：刷新完成后剧集海报正常加载出来，或点进 搜索图像 能看到可选海报。
+
+避坑提示：清理时不要直接 rm -rf /var/lib/emby/cache/* 把整个 cache 目录全清空，里面还包含 images 缩略图缓存和临时运行目录，全删会导致整个媒体库封面重新生成、滑动变慢。只清上面列出的 httpclient 和刮削器目录最安全。
