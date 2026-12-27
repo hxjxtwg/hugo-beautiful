@@ -1766,9 +1766,9 @@ def get_mount_root():
     if os.path.exists(TG_SETTINGS_DB):
         try:
             with open(TG_SETTINGS_DB, "r", encoding="utf-8") as f:
-                return json.load(f).get("mount_root", "/135/189cas").rstrip("/")
+                return json.load(f).get("mount_root", "/177/189cas").rstrip("/")
         except: pass
-    return "/135/189cas"
+    return "/177/189cas"
 
 def is_in_idle_window(now_dt, start_hm, end_hm):
     now_m = now_dt.hour * 60 + now_dt.minute
@@ -1786,11 +1786,33 @@ def get_next_idle_start(now_dt, start_hm, end_hm):
         target += datetime.timedelta(days=1)
     return target
 
-async def notify_steward_log(msg, level="INFO"):
+_LOCAL_REDO_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "redo_bg.log")
+
+def _append_local_redo_log(line_text):
+    if os.environ.get("REDO_AGENT_SPAWNED") == "1":
+        return
     try:
-        print(f"[{level}] {msg}", flush=True)
+        if os.path.isfile(_LOCAL_REDO_LOG) and os.path.getsize(_LOCAL_REDO_LOG) > 512 * 1024:
+            with open(_LOCAL_REDO_LOG, "rb") as rf:
+                rf.seek(-256 * 1024, os.SEEK_END)
+                tail = rf.read()
+            nl = tail.find(b"\n")
+            if nl >= 0:
+                tail = tail[nl + 1:]
+            with open(_LOCAL_REDO_LOG, "wb") as wf:
+                wf.write(tail)
+        with open(_LOCAL_REDO_LOG, "a", encoding="utf-8", errors="replace") as lf:
+            lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {line_text}\n")
     except Exception:
         pass
+
+async def notify_steward_log(msg, level="INFO"):
+    line_str = f"[{level}] {msg}"
+    try:
+        print(line_str, flush=True)
+    except Exception:
+        pass
+    _append_local_redo_log(line_str)
     try:
         async with httpx.AsyncClient(timeout=2.0, trust_env=False, proxy=None) as client:
             await client.post(f"{STEWARD_BASE_URL}/api/remote_log", json={"level": level, "msg": msg})

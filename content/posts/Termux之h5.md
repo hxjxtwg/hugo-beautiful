@@ -376,7 +376,7 @@ TECH_KEYWORDS = [
     '禁转', '限转', '零魔', '完结', '分集', '大包', '动画', '短剧', '驻站', '驿站',
     '中字', '英字', '国语', '粤语', '英语', '简繁', '双语', '特效', '杜比', '高帧', '高码', '臻彩MAX', '高分', 'DIY',
     '4K', '2160P', '1440P', '1080P', '720P', 'WEB-DL', 'BLU-RAY', 'BLURAY', 'REMUX',
-    'HDR10+', 'HDR10', 'HDRVIVID', 'HDR', 'DOVI', 'DOLBY VISION', 'DV', 'SDRE', 'SDR', '60FPS', 'HFR', 'HQ',
+    'HDR10+', 'HDR10', 'HDRVIVID', 'HDR', 'DOVI', 'DOLBY VISION', 'DV', 'SDRE', 'SDR', '60FPS', 'HFR', 'HQ', 'PURE', 'IQ',
     'H.265', 'H.264', 'H265', 'H264', 'X265', 'X264', 'HEVC', 'AVC', 'AAC', 'DDP', 'ATMOS', 'TRUEHD', 'DTS-HD', '10BIT'
 ]
 TECH_KEYWORDS_UP = {k.upper() for k in TECH_KEYWORDS}
@@ -385,7 +385,7 @@ def auto_extract_tags(text, current_tags):
     if not text:
         return current_tags
     en_matches = re.findall(
-        r'(?i)\b(4K|2160P|1080P|720P|WEB-DL|BLU-RAY|BLURAY|REMUX|HDR10\+|HDR10|HDRVIVID|HDR|DOVI|DV|SDRE|SDR|60FPS|HFR|HQ|H\.?265|H\.?264|X265|X264|HEVC|AVC|ATMOS|TRUEHD|DTS-HD)\b',
+        r'(?i)\b(4K|2160P|1080P|720P|WEB-DL|BLU-RAY|BLURAY|REMUX|HDR10\+|HDR10|HDRVIVID|HDR|DOVI|DV|SDRE|SDR|60FPS|HFR|HQ|PURE|IQ|H\.?265|H\.?264|X265|X264|HEVC|AVC|ATMOS|TRUEHD|DTS-HD)\b',
         text
     )
     for m in en_matches:
@@ -412,7 +412,7 @@ def sort_tags(tags):
         remaining.append(k)
 
     t_res = ['4K', '2160P', '1080P', '720P']
-    t_hdr = ['DV', 'HDRVIVID', 'HDR10+', 'HDR10', 'HDR', 'SDRE', 'SDR']
+    t_hdr = ['PURE', 'IQ', 'DV', 'HDRVIVID', 'HDR10+', 'HDR10', 'HDR', 'SDRE', 'SDR']
     t_fps = ['60FPS', 'HFR', 'BLU-RAY', 'REMUX']
     t_enc = ['WEB-DL', 'H.265', 'H.264', 'H265', 'H264', 'X265', 'X264', 'HEVC', 'AVC', 'ATMOS', 'TRUEHD', 'DTS-HD', 'HQ']
 
@@ -2358,13 +2358,18 @@ HTML_TEMPLATE = """
 <html lang="zh-CN">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" id="themeColorMeta" content="#ffffff">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>{{ site_cfg.name }} · PT 聚合</title>
     <style>
         :root { --bg-color: #faf8f5; --card-bg: #ffffff; --text-main: #27272a; --text-sub: #71717a; --border-color: #ede9e3; --topbar-bg: #ffffff; --icon-bg: {{ site_cfg.icon_bg }}; --primary-color: {{ site_cfg.primary }}; }
-        [data-theme="dark"] { --bg-color: #141417; --card-bg: #1e1f24; --text-main: #f4f4f5; --text-sub: #a1a1aa; --border-color: #2e3038; --topbar-bg: #1e1f24; --icon-bg: {{ site_cfg.icon_bg_dark }}; --primary-color: {{ site_cfg.primary_dark }}; }
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background-color: var(--bg-color); color: var(--text-main); margin: 0; padding: 0; padding-top: {% if show_cats %}95px{% else %}55px{% endif %}; }
-        .top-bar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: var(--topbar-bg); display: flex; align-items: center; justify-content: space-between; padding: 0 15px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); z-index: 100; }
+        [data-theme="dark"] { --bg-color: #0a1020; --card-bg: #111828; --text-main: #e2e8f0; --text-sub: #94a3b8; --border-color: #1e293b; --topbar-bg: #101727; --icon-bg: {{ site_cfg.icon_bg_dark }}; --primary-color: {{ site_cfg.primary_dark }}; }
+        [data-theme="dark"] .badge-toggle { background: #232a3d; color: #94a3b8; }
+        [data-theme="dark"] .poster { background-color: #182235; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background-color: var(--bg-color); color: var(--text-main); margin: 0; padding: 0; padding-top: calc({% if show_cats %}95px{% else %}55px{% endif %} + env(safe-area-inset-top, 0px)); }
+        .top-bar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: var(--topbar-bg); display: flex; align-items: center; justify-content: space-between; padding: env(safe-area-inset-top, 0px) 15px 0 15px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); z-index: 100; }
         .menu-btn { width: 22px; height: 16px; cursor: pointer; display: flex; flex-direction: column; justify-content: space-between; }
         .menu-btn span { display: block; height: 2px; width: 100%; background: var(--text-main); border-radius: 2px; }
         .logo { font-weight: 800; font-size: 18px; color: var(--primary-color); display: flex; align-items: center; gap: 5px; cursor: pointer; }
@@ -2380,12 +2385,12 @@ HTML_TEMPLATE = """
         .sk-lines { flex: 1; display: flex; flex-direction: column; gap: 10px; padding: 4px 0; }
         @keyframes skshimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 
-        .category-bar { position: fixed; top: 50px; left: 0; right: 0; height: 45px; background: var(--topbar-bg); display: flex; align-items: center; padding: 0 15px; gap: 10px; overflow-x: auto; white-space: nowrap; scrollbar-width: none; z-index: 99; border-bottom: 1px solid var(--border-color); }
+        .category-bar { position: fixed; top: calc(50px + env(safe-area-inset-top, 0px)); left: 0; right: 0; height: 45px; background: var(--topbar-bg); display: flex; align-items: center; padding: 0 15px; gap: 10px; overflow-x: auto; white-space: nowrap; scrollbar-width: none; z-index: 99; border-bottom: 1px solid var(--border-color); }
         .category-bar::-webkit-scrollbar { display: none; }
         .cat-item { font-size: 13px; color: var(--text-main); text-decoration: none; padding: 6px 14px; border-radius: 20px; background: var(--icon-bg); font-weight: 500; }
         .cat-item.active { background: var(--primary-color); color: #fff; }
 
-        .sidebar { position: fixed; top: 0; left: -280px; bottom: 0; width: 274px; background: var(--card-bg); z-index: 1001; transition: left 0.28s; box-shadow: 2px 0 12px rgba(0,0,0,0.14); padding: 14px 0 24px 0; display: flex; flex-direction: column; overflow-y: auto; }
+        .sidebar { position: fixed; top: 0; left: -280px; bottom: 0; width: 274px; background: var(--card-bg); z-index: 1001; transition: left 0.28s; box-shadow: 2px 0 12px rgba(0,0,0,0.14); padding: calc(14px + env(safe-area-inset-top, 0px)) 0 24px 0; display: flex; flex-direction: column; overflow-y: auto; }
         .sidebar.open { left: 0; }
         .sb-sec-title { font-size: 11px; font-weight: bold; color: var(--text-sub); padding: 6px 16px 8px 16px; letter-spacing: 0.5px; }
         .site-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; padding: 0 14px 12px 14px; border-bottom: 1px solid var(--border-color); margin-bottom: 6px; }
@@ -2523,8 +2528,11 @@ HTML_TEMPLATE = """
         const DETAIL_BACK_KEY = 'h5pt_detail_back_' + location.pathname + location.search;
 
         function setTheme(theme) {
-            if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+            const isDark = (theme === 'dark');
+            if (isDark) document.documentElement.setAttribute('data-theme', 'dark');
             else document.documentElement.removeAttribute('data-theme');
+            const tc = document.getElementById('themeColorMeta');
+            if (tc) tc.setAttribute('content', isDark ? '#101727' : '#ffffff');
         }
         setTheme(localStorage.getItem('h5pt_theme') || 'light');
         window.toggleTags = function(btn) {
@@ -2637,7 +2645,7 @@ HTML_TEMPLATE = """
 
         <div class="qbt-sec-lbl"><span>3. 附加标签 (洗码 / 上传网盘 / 版本 组内自动互斥替换)</span></div>
         <div class="qbt-pills qbt-row-single" id="qbtQuickTagPills" style="margin-bottom:5px;">
-            <div class="qbt-pill wash-pill active" data-wash="洗码" onclick="selectWashTag('洗码')">洗码</div>
+            <div class="qbt-pill wash-pill" data-wash="洗码" onclick="selectWashTag('洗码')">洗码</div>
             <div class="qbt-pill wash-pill" data-wash="全洗码" onclick="selectWashTag('全洗码')">全洗码</div>
             <div class="qbt-pill upload-pill active" data-upload="" onclick="selectUploadTag('')">只传189</div>
             <div class="qbt-pill upload-pill" data-upload="只传139" onclick="selectUploadTag('只传139')">只传139</div>
@@ -2647,11 +2655,11 @@ HTML_TEMPLATE = """
         <div class="qbt-pills qbt-row-single" id="qbtIdleUploadRow" style="margin-bottom:6px;">
             <div class="qbt-pill idle-pill" data-qbtag="闲时" onclick="toggleInputTag('闲时')">闲时</div>
             <div class="qbt-pill idle-pill" data-qbtag="S=1" onclick="toggleInputTag('S=1')">S=1</div>
-            <div class="qbt-pill idle-pill" data-qbtag="去组" onclick="toggleInputTag('去组')">去组</div>
+            <div class="qbt-pill idle-pill active" data-qbtag="去组" onclick="toggleInputTag('去组')">去组</div>
             <div class="qbt-pill idle-pill" data-qbtag="入池" onclick="toggleInputTag('入池')">入池</div>
         </div>
         <div class="qbt-tag-groups" id="qbtTagPills"></div>
-        <input type="text" id="qbtCustomTags" class="qbt-input" value="洗码" oninput="onCustomTagsInput()">
+        <input type="text" id="qbtCustomTags" class="qbt-input" value="去组" oninput="onCustomTagsInput()">
 
         <div id="pushOptionsZone">
             <div class="push-opt-row">
@@ -3231,6 +3239,8 @@ HTML_TEMPLATE = """
 
             const specs = [];
             const allDefs = [
+                {label: 'Pure', test: /(?:^|[\s.\-_])Pure(?:$|[\s.\-_])/i, regex: 'Pure', active: true, syncTag: true},
+                {label: 'IQ', test: /(?:^|[\s.\-_])IQ(?:$|[\s.\-_])/i, regex: BS + 'bIQ' + BS + 'b', active: true, syncTag: true},
                 {label: '2160p', test: /(?:^|[\s.\-_])(2160p|4K)(?:$|[\s.\-_])/i, regex: '2160p', active: true, syncTag: false},
                 {label: '1080p', test: /(?:^|[\s.\-_])1080p(?:$|[\s.\-_])/i, regex: '1080p', active: true, syncTag: false},
                 {label: 'HFR', test: /(?:^|[\s.\-_])(60fps|HFR)(?:$|[\s.\-_])/i, regex: '(?:60fps|HFR)', active: true, syncTag: false},
@@ -3246,6 +3256,17 @@ HTML_TEMPLATE = """
                 {label: 'H264', test: /H\.?264|AVC|x264/i, regex: '(?:264|AVC)', active: false, syncTag: false}
             ];
             allDefs.forEach(d => { const pos = title.search(d.test); if (pos !== -1) specs.push({label: d.label, regex: d.regex, active: d.active, syncTag: d.syncTag, pos: pos}); });
+
+            const srcMatch = title.match(/(?:^|[\s.\-_])([A-Za-z][A-Za-z0-9\-\+]{1,14})[\s.\-_]+WEB[\-.]?(?:DL|Rip)(?:$|[\s.\-_])/i);
+            if (srcMatch && srcMatch[1]) {
+                const srcTok = srcMatch[1];
+                const nonSrcRe = /^(?:WEB|UHD|HD|FHD|SD|4K|2K|HDR|HDR10|HDR10\+|HDRVIVID|DV|DOVI|SDR|SDRE|HQ|HFR|PURE|LIVE|IQ|MAXPLUS|HEVC|AVC|X265|X264|H265|H264|AAC|DDP|ATMOS|TRUEHD|DTS|FLAC|REMUX|BLURAY|BLU-RAY|COMPLETE|PACK|EXTENDED|UNCUT|REPACK|PROPER|INTERNAL|LIMITED|MULTI|DUAL|SUB|DUB|S\d{1,2}|E\d+|EP\d+)$/i;
+                const minSrcPos = cutMatch ? cutMatch[1].length : 0;
+                if (!nonSrcRe.test(srcTok) && (srcMatch.index >= minSrcPos)) {
+                    const escSrc = srcTok.replace(/[+.-]/g, BS + '$&');
+                    specs.push({label: '源:' + srcTok, regex: escSrc, active: false, syncTag: false, pos: srcMatch.index});
+                }
+            }
             specs.sort((a, b) => a.pos - b.pos);
             if (grp) {
                 const safeGrp = grp.replace(/[^A-Za-z0-9_@]/g, '');
@@ -3276,20 +3297,23 @@ HTML_TEMPLATE = """
             const parts = [core, ...activeSpecs.map(s => (s.regex.includes('|') && !s.regex.startsWith('(')) ? `(?:${s.regex})` : s.regex)].filter(Boolean);
             document.getElementById('rssFinalRegex').value = parts.join('.*');
 
+            const BS = String.fromCharCode(92);
             const baseExcludes = ['合集', 'Complete', 'Pack', '全集', '招募'];
             const exclusivePool = [
+                {label: 'Pure', exclude: 'Pure'},
+                {label: 'IQ', exclude: BS + 'bIQ' + BS + 'b'},
                 {label: 'DV', exclude: 'DV|DoVi'}, {label: 'HDR', exclude: 'HDR|HDRVivid'},
                 {label: 'HQ', exclude: 'HQ'}, {label: 'SDRE', exclude: 'SDRE'},
                 {label: 'HFR', exclude: '60fps|HFR'}, {label: 'MAXPLUS', exclude: 'MAXPLUS'}
             ];
             document.getElementById('rssExcludeRegex').value = [...baseExcludes, ...exclusivePool.filter(i => !activeLabels.includes(i.label)).map(i => i.exclude)].join('|');
 
-            const namePriority = ['DV', 'HDR', 'HQ', 'SDRE', 'SDR', 'HFR'];
+            const namePriority = ['Pure', 'IQ', 'DV', 'HDR', 'HQ', 'SDRE', 'SDR', 'HFR'];
             const singleNameVer = namePriority.find(v => activeLabels.includes(v));
             document.getElementById('rssRuleName').value = singleNameVer ? `${rssBaseCnName} ${singleNameVer}` : rssBaseCnName;
 
             if (!isVerTagManuallyEdited) {
-                const verPriority = ['DV', 'HDR', 'HQ', 'SDR'];
+                const verPriority = ['Pure', 'IQ', 'DV', 'HDR', 'HQ', 'SDR'];
                 const singleVer = verPriority.find(v => activeSpecs.filter(s => s.syncTag).map(s => s.label).includes(v));
                 let baseTags = getCurrentTagArray().filter(t => !verPriority.includes(t));
                 if (singleVer) baseTags.push(singleVer);
@@ -3307,7 +3331,7 @@ HTML_TEMPLATE = """
             currentPushTitle = title || '';
             document.getElementById('qbtSheetTitle').innerText = title || ('种子 #' + tid);
             document.getElementById('qbtDirectBtn').href = SITE_BASE_PATH + '/download/' + tid;
-            document.getElementById('qbtCustomTags').value = '洗码';
+            document.getElementById('qbtCustomTags').value = '去组';
             resetFilePicker();
             isVerTagManuallyEdited = false;
             isShowTagManuallyEdited = false;
@@ -3882,13 +3906,16 @@ DETAIL_TEMPLATE = """
 <html lang="zh-CN">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" id="themeColorMeta" content="#ffffff">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>{{ title }}</title>
     <style>
-        :root { --bg-color: #faf8f5; --card-bg: #ffffff; --text-main: #27272a; --text-sub: #71717a; --border-color: #ede9e3; --primary-color: {{ site_cfg.primary }}; }
-        [data-theme="dark"] { --bg-color: #141417; --card-bg: #1e1f24; --text-main: #f4f4f5; --text-sub: #a1a1aa; --border-color: #2e3038; --primary-color: {{ site_cfg.primary_dark }}; }
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg-color); color: var(--text-main); margin: 0; padding: 58px 10px 30px 10px; line-height: 1.55; }
-        .top-bar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: var(--card-bg); display: flex; align-items: center; justify-content: space-between; padding: 0 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); z-index: 100; }
+        :root { --bg-color: #faf8f5; --card-bg: #ffffff; --topbar-bg: #ffffff; --text-main: #27272a; --text-sub: #71717a; --border-color: #ede9e3; --primary-color: {{ site_cfg.primary }}; }
+        [data-theme="dark"] { --bg-color: #0a1020; --card-bg: #111828; --topbar-bg: #101727; --text-main: #e2e8f0; --text-sub: #94a3b8; --border-color: #1e293b; --primary-color: {{ site_cfg.primary_dark }}; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg-color); color: var(--text-main); margin: 0; padding: calc(58px + env(safe-area-inset-top, 0px)) 10px 30px 10px; line-height: 1.55; }
+        .top-bar { position: fixed; top: 0; left: 0; right: 0; height: 50px; background: var(--topbar-bg); display: flex; align-items: center; justify-content: space-between; padding: env(safe-area-inset-top, 0px) 12px 0 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.06); z-index: 100; }
         .back-btn { color: var(--primary-color); font-weight: bold; font-size: 14px; text-decoration: none; padding: 6px 10px; border-radius: 8px; background: rgba(128,128,128,0.12); }
         .ext-btn { color: var(--text-sub); font-size: 12px; text-decoration: none; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border-color); }
         .card { background: var(--card-bg); border-radius: 10px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border-color); }
@@ -3902,7 +3929,7 @@ DETAIL_TEMPLATE = """
     </style>
 </head>
 <body>
-    <script>if (localStorage.getItem('h5pt_theme') === 'dark') document.documentElement.setAttribute('data-theme', 'dark');</script>
+    <script>if (localStorage.getItem('h5pt_theme') === 'dark') { document.documentElement.setAttribute('data-theme', 'dark'); const tc = document.getElementById('themeColorMeta'); if (tc) tc.setAttribute('content', '#101727'); }</script>
     <div class="top-bar">
         <a href="javascript:history.length>1?history.back():location.href='/s/{{ site_id }}/'" class="back-btn">‹ 返回列表</a>
         <span style="font-weight:bold; font-size:14px;">{{ site_cfg.short_name }} · 详情</span>

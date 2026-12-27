@@ -487,6 +487,8 @@ reload_globals()
 # ==========================================
 _dropbox_lock = threading.Lock()
 _sync139_lock = threading.Lock()
+_trigger139_state_lock = threading.Lock()
+_trigger139_active = {}  # {norm_dir: {"recheck": bool}}
 
 
 def match_cat_key(cat_key):
@@ -4100,12 +4102,15 @@ def _sync_139_to_smart_strm_locked(target_dir, force_rebuild=False, is_webhook=F
             except Exception: pass
                 
         else:
+            already_synced_local = False
             if is_webhook:
-                for _ in range(120):
+                for wait_idx in range(120):
                     has_new = False
+                    existing_cas_cnt = 0
                     if os.path.exists(local_dir) and os.path.isdir(local_dir):
                         for f in os.listdir(local_dir):
                             if not any(f.lower().endswith(ext) for ext in ['.cas', '.iso']): continue
+                            existing_cas_cnt += 1
                             loc_f_path = os.path.join(local_dir, f).replace("\\", "/")
                             l_stat = os.stat(loc_f_path)
                             
@@ -4140,6 +4145,10 @@ def _sync_139_to_smart_strm_locked(target_dir, force_rebuild=False, is_webhook=F
                                     cursor.execute("INSERT OR REPLACE INTO history (file_path, mtime, file_size) VALUES (?, ?, ?)", (loc_f_path, l_stat.st_mtime, l_stat.st_size))
                         time.sleep(0.5)
                         break
+                    # 如果目录里已有 .cas 且全部已生成 STRM（无 Syncthing 临时文件），最多观察 3 秒即秒退，绝不白等 120 秒
+                    if existing_cas_cnt > 0 and not _has_syncthing_tmp(local_dir) and wait_idx >= 3:
+                        already_synced_local = True
+                        break
                     time.sleep(1.0)
             else:
                 if os.path.exists(local_dir) and os.path.isdir(local_dir):
@@ -4166,7 +4175,10 @@ def _sync_139_to_smart_strm_locked(target_dir, force_rebuild=False, is_webhook=F
         
         if not files_to_process:
             if is_webhook:
-                logger.warning(f"⚠️ [139投递失败] 扫描完毕，没发现任何新 .cas 文件！(传输太慢或路径有误): {target_dir}")
+                if locals().get("already_synced_local"):
+                    logger.info(f"✅ [139投递] 目录内所有 .cas 均已同步生成 STRM，自动跳过重复触发: {target_dir}")
+                else:
+                    logger.warning(f"⚠️ [139投递失败] 扫描完毕，没发现任何新 .cas 文件！(传输太慢或路径有误): {target_dir}")
             return None
 
         valid_files = 0
@@ -4217,20 +4229,33 @@ def trigger_139():
         target_dir = request.json.get('path')
         
     if target_dir:
+        norm_dir = str(target_dir).strip().replace("\\", "/").rstrip("/")
+        with _trigger139_state_lock:
+            if norm_dir in _trigger139_active:
+                _trigger139_active[norm_dir]["recheck"] = True
+                return "✅ 139 同目录投递信号已自动合并", 200
+            _trigger139_active[norm_dir] = {"recheck": False}
+
         def handle_139_external():
-            # 💥 关键修复：加入强力防爆网，任何错误都会打到控制台，绝不死得不明不白！
             try:
-                logger.info(f"⚡ [外部139投递] 收到闪电信号: {target_dir}")
-                
-                t_strm_dir = sync_139_to_smart_strm(target_dir, is_webhook=True)
-                
-                if t_strm_dir:
-                    schedule_emby_refresh(t_strm_dir, delay_sec=3.0, tag="外部139投递")
-                    
+                logger.info(f"⚡ [外部139投递] 收到闪电信号: {norm_dir}")
+                while True:
+                    t_strm_dir = sync_139_to_smart_strm(norm_dir, is_webhook=True)
+                    if t_strm_dir:
+                        schedule_emby_refresh(t_strm_dir, delay_sec=3.0, tag="外部139投递")
+                    with _trigger139_state_lock:
+                        st = _trigger139_active.get(norm_dir)
+                        if st and st.get("recheck"):
+                            st["recheck"] = False
+                            continue
+                        _trigger139_active.pop(norm_dir, None)
+                        break
             except Exception as e:
+                with _trigger139_state_lock:
+                    _trigger139_active.pop(norm_dir, None)
                 logger.error(f"❌ [外部139投递] 后台线程发生致命崩溃: {e}")
                 
-        threading.Thread(target=handle_139_external).start()
+        threading.Thread(target=handle_139_external, daemon=True).start()
         return "✅ 139 外部投递信号已接入前台缓冲队列", 200
         
     return "❌ 缺少 path 参数", 400

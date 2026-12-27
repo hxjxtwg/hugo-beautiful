@@ -27,7 +27,7 @@ tags:
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🔁 多端统一重推代理 (redo_agent_v2.py)
+🔁 多端统一重推代理 (redo_agent_v4.py)
 - 零第三方依赖，Windows 电脑端 & Android Termux 手机端通用
 - 支持：查看待重推队列、单推/顺序全推、删记录、查日志、查看/强杀运行中的 qbt_delivery 进程
 """
@@ -125,6 +125,7 @@ def _spawn_delivery(item, wait_finish=False):
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    env["REDO_AGENT_SPAWNED"] = "1"
     log_f = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
     try:
         log_f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 🚀 拉起重推: [{category}] {torrent} | 标签: {tag or '(无)'}\n")
@@ -203,6 +204,8 @@ def list_delivery_procs():
     procs = []
     if os.name == "nt":
         ps_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
             "Get-CimInstance Win32_Process -Filter \"Name like 'python%.exe'\" "
             "| Where-Object { $_.CommandLine -like '*qbt_delivery*' } "
             "| Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress"
@@ -466,7 +469,7 @@ class RedoAgentHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), RedoAgentHandler)
-    print(f"🚀 redo_agent_v2 started on http://{LISTEN_HOST}:{LISTEN_PORT} | work_dir={WORK_DIR}", flush=True)
+    print(f"🚀 redo_agent_v4 started on http://{LISTEN_HOST}:{LISTEN_PORT} | work_dir={WORK_DIR}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

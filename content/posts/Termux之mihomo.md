@@ -287,6 +287,8 @@ crontab -l
 python3 ~/.config/mihomo/tg_switch.py 白天电报池
 ```
 
+验证： 运行 crontab -l 确认顶部已包含 PATH=、HOME=、LANG=en_US.UTF-8 三行；再手动敲一次 python3 ~/.config/mihomo/tg_switch.py night，等 2 分钟执行 tail -n 5 ~/.config/mihomo/tg_switch.log，看到自动打印 ⏰ 巡检自纠偏 切回 白天电报池 即彻底到位。
+
 3.斩断旧代理并无缝移交 PM2：
 
 后台守护启动
