@@ -2147,5 +2147,367 @@ public class MainActivity extends BridgeActivity {
     }
 }
 ```
+4.完全沉浸式
 
+打开 res/values/styles.xml 文件。
 
+找到 AppTheme.NoActionBarLaunch 这一段，整个<style>替换修改成
+
+```
+    <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_layout</item>
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+```
+自动避开摄像头高度MainActivity.java
+```
+// 【【【 关键：这是您的 ID ！】】】
+package com.xxsky.l9;
+
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.LinearLayout;
+import android.widget.Toast;
+
+import androidx.activity.OnBackPressedCallback;
+import androidx.coordinatorlayout.widget.CoordinatorLayout;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
+
+import com.getcapacitor.BridgeActivity;
+
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class MainActivity extends BridgeActivity {
+
+    private WebView webView;
+    private SwipeRefreshLayout swipeRefreshLayout;
+    private View statusBarSpacer;
+    private View navBarSpacer;
+
+    @SuppressWarnings("deprecation")
+    private void disableSystemBarContrast(Window window) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyLegacyBarColors(Window window, int topColor, int navColor) {
+        window.setStatusBarColor(topColor);
+        window.setNavigationBarColor(navColor);
+    }
+
+    // 隐藏系统顶部状态栏（从顶部下滑可临时呼出，几秒后自动隐藏）
+    private void hideStatusBar() {
+        Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            window.setAttributes(lp);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+        WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
+        ctrl.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        ctrl.hide(WindowInsetsCompat.Type.statusBars());
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            hideStatusBar();
+        }
+    }
+
+    // 统一设置顶部挖孔避让条 + 底部导航栏颜色与图标深浅（兼容 Android 10~16）
+    private void applySystemBarColor(final String hex, final boolean isDark) {
+        runOnUiThread(() -> {
+            try {
+                int topColor = Color.parseColor(hex);
+                int navColor = Color.parseColor(isDark ? "#0a1020" : "#faf8f5");
+                if (statusBarSpacer != null) {
+                    statusBarSpacer.setBackgroundColor(topColor);
+                }
+                if (navBarSpacer != null) {
+                    navBarSpacer.setBackgroundColor(navColor);
+                }
+                Window window = getWindow();
+                window.getDecorView().setBackgroundColor(topColor);
+                applyLegacyBarColors(window, topColor, navColor);
+                WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
+                ctrl.setAppearanceLightStatusBars(!isDark);
+                ctrl.setAppearanceLightNavigationBars(!isDark);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        // 开启沉浸式 Edge-to-Edge，关闭系统半透明遮罩并隐藏系统状态栏
+        Window window = getWindow();
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        disableSystemBarContrast(window);
+        hideStatusBar();
+
+        this.webView = this.bridge.getWebView();
+
+        // 暴露给网页 JS：监听深浅模式切换并同步顶部/底部栏颜色
+        this.webView.addJavascriptInterface(new Object() {
+            @SuppressWarnings("unused")
+            @JavascriptInterface
+            public void setBar(String hex, boolean isDark) {
+                applySystemBarColor(hex, isDark);
+            }
+        }, "AndroidBar");
+
+        // --- 用垂直容器包裹：[顶部挖孔同色条] + [下拉刷新 WebView] + [底部导航栏同色条] ---
+        this.swipeRefreshLayout = new SwipeRefreshLayout(this);
+        ViewGroup parent = (ViewGroup) this.webView.getParent();
+        if (parent != null) {
+            // 清除 Capacitor 外层 CoordinatorLayout 自带的灰色状态栏背景与拦截
+            parent.setFitsSystemWindows(false);
+            if (parent instanceof CoordinatorLayout) {
+                ((CoordinatorLayout) parent).setStatusBarBackground(null);
+            }
+
+            parent.removeView(this.webView);
+
+            this.swipeRefreshLayout.addView(this.webView, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+
+            LinearLayout rootLayout = new LinearLayout(this);
+            rootLayout.setOrientation(LinearLayout.VERTICAL);
+
+            this.statusBarSpacer = new View(this);
+            this.statusBarSpacer.setBackgroundColor(Color.parseColor("#101727"));
+            rootLayout.addView(this.statusBarSpacer, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0));
+
+            rootLayout.addView(this.swipeRefreshLayout, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
+
+            this.navBarSpacer = new View(this);
+            this.navBarSpacer.setBackgroundColor(Color.parseColor("#0a1020"));
+            rootLayout.addView(this.navBarSpacer, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0));
+
+            parent.addView(rootLayout, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+
+            // 隐藏状态栏后仅保留前置摄像头挖孔高度（无挖孔则为 0），底部避让手势条与软键盘
+            ViewCompat.setOnApplyWindowInsetsListener(rootLayout, (v, insets) -> {
+                Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+                Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+                Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+
+                int topH = cutout.top;
+                ViewGroup.LayoutParams topLp = statusBarSpacer.getLayoutParams();
+                if (topLp.height != topH) {
+                    topLp.height = topH;
+                    statusBarSpacer.setLayoutParams(topLp);
+                }
+
+                int bottomH = Math.max(sysBars.bottom, ime.bottom);
+                ViewGroup.LayoutParams botLp = navBarSpacer.getLayoutParams();
+                if (botLp.height != bottomH) {
+                    botLp.height = bottomH;
+                    navBarSpacer.setLayoutParams(botLp);
+                }
+                return WindowInsetsCompat.CONSUMED;
+            });
+            ViewCompat.requestApplyInsets(rootLayout);
+        }
+
+        // 启动默认设为暗黑同色 #101727 + 白色图标
+        applySystemBarColor("#101727", true);
+
+        this.swipeRefreshLayout.setOnRefreshListener(() -> webView.reload());
+
+        // --- 解决下拉刷新与网页滑动的冲突 ---
+        this.webView.getViewTreeObserver().addOnScrollChangedListener(() -> {
+            if (swipeRefreshLayout != null) {
+                swipeRefreshLayout.setEnabled(webView.getScrollY() == 0);
+            }
+        });
+
+        WebSettings webSettings = this.webView.getSettings();
+        webSettings.setJavaScriptCanOpenWindowsAutomatically(true);
+
+        // --- 网页自适应与缩放优化 ---
+        webSettings.setUseWideViewPort(true);
+        webSettings.setLoadWithOverviewMode(true);
+        webSettings.setSupportZoom(true);
+        webSettings.setBuiltInZoomControls(true);
+        webSettings.setDisplayZoomControls(false);
+
+        // --- 防频繁掉线与多媒体加载优化 ---
+        webSettings.setDomStorageEnabled(true);
+        webSettings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+
+        // --- 破解网页 JS 防复制机制 + 停止下拉动画 + 自动同步状态栏颜色 ---
+        this.webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                view.loadUrl(request.getUrl().toString());
+                return true;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (swipeRefreshLayout != null) {
+                    swipeRefreshLayout.setRefreshing(false);
+                }
+                view.evaluateJavascript(
+                        "(function() { " +
+                                "var style = document.createElement('style');" +
+                                "style.innerHTML = '* { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }';" +
+                                "document.head.appendChild(style);" +
+                                "document.oncontextmenu = null; " +
+                                "window.oncontextmenu = null; " +
+                                "document.onselectstart = null; " +
+                                "var syncBar = function() {" +
+                                "  var m = document.querySelector('meta[name=\"theme-color\"]');" +
+                                "  var isDark = document.documentElement.getAttribute('data-theme') === 'dark';" +
+                                "  var c = (m && m.content) ? m.content : (isDark ? '#101727' : '#ffffff');" +
+                                "  if (window.AndroidBar) window.AndroidBar.setBar(c, isDark);" +
+                                "};" +
+                                "syncBar();" +
+                                "var mEl = document.querySelector('meta[name=\"theme-color\"]');" +
+                                "if (mEl && !window.__barObs) {" +
+                                "  window.__barObs = new MutationObserver(syncBar);" +
+                                "  window.__barObs.observe(mEl, { attributes: true, attributeFilter: ['content'] });" +
+                                "}" +
+                                "})()", null);
+            }
+        });
+
+        // --- 独立弹窗长按事件（解决缩放误触） ---
+        this.webView.setLongClickable(true);
+        this.webView.setOnLongClickListener(v -> {
+            WebView.HitTestResult result = ((WebView) v).getHitTestResult();
+            int type = result.getType();
+            if (type == WebView.HitTestResult.SRC_ANCHOR_TYPE || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                final String url = result.getExtra();
+                if (url != null) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("链接操作")
+                            .setItems(new String[]{"复制链接地址"}, (dialog, which) -> {
+                                if (which == 0) {
+                                    ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                    if (clipboard != null) {
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Copied Link", url));
+                                        Toast.makeText(MainActivity.this, "✅ 链接已复制", Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                            }).show();
+                    return true;
+                }
+            } else if (type == WebView.HitTestResult.IMAGE_TYPE) {
+                final String url = result.getExtra();
+                if (url != null) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("图片操作")
+                            .setItems(new String[]{"复制图片地址"}, (dialog, which) -> {
+                                if (which == 0) {
+                                    ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                    if (clipboard != null) {
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Copied Image", url));
+                                        Toast.makeText(MainActivity.this, "✅ 图片地址已复制", Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                            }).show();
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        // --- 接管原生下载功能并正则优化文件名 ---
+        this.webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            String cookies = CookieManager.getInstance().getCookie(url);
+            request.addRequestHeader("cookie", cookies);
+            request.addRequestHeader("User-Agent", userAgent);
+
+            String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+            if (contentDisposition != null) {
+                try {
+                    Matcher m1 = Pattern.compile("filename\\*\\s*=\\s*UTF-8''([^;]+)", Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
+                    Matcher m2 = Pattern.compile("filename\\s*=\\s*\"?([^\";]+)\"?", Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
+                    String enc = m1.find() ? m1.group(1) : (m2.find() ? m2.group(1) : null);
+                    if (enc != null) {
+                        fileName = Uri.decode(enc);
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            fileName = fileName.replaceAll("^\\[.*?][.\\s_-]*", "");
+            if (fileName.startsWith("download.php")) {
+                fileName = "PT_Torrent_" + System.currentTimeMillis() + ".torrent";
+            } else if (!fileName.endsWith(".torrent") && mimeType != null && mimeType.contains("torrent")) {
+                fileName = fileName + ".torrent";
+            }
+
+            request.setDescription("正在下载...");
+            request.setTitle(fileName);
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            if (dm != null) {
+                dm.enqueue(request);
+                Toast.makeText(getApplicationContext(), "开始下载: " + fileName, Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        // --- 返回键逻辑（新版 OnBackPressedDispatcher，无废弃警告） ---
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                }
+            }
+        });
+    }
+}
+```
