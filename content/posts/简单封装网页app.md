@@ -2906,3 +2906,894 @@ public class MainActivity extends BridgeActivity {
     }
 }
 ```
+### 附录三
+1.capacitor.config.json
+```
+{
+  "appId": "com.xxsky.csv",
+  "appName": "casplay",
+  "webDir": "public",
+  "android": {
+    "adjustMarginsForEdgeToEdge": "disable"
+  },
+  "server": {
+    "url": "https://play.363689.xyz/admin",
+    "cleartext": true
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "disable",
+      "style": "DARK"
+    }
+  }
+}
+```
+2.res/values/styles.xml
+```
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Base application theme. -->
+    <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+        <item name="colorPrimary">@color/colorPrimary</item>
+        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+        <item name="colorAccent">@color/colorAccent</item>
+    </style>
+
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:background">@null</item>
+        <item name="android:windowBackground">@color/app_dark_bg</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:windowTranslucentStatus">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+
+    <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_layout</item>
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:windowTranslucentStatus">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+
+    <color name="app_dark_bg">#101727</color>
+
+</resources>
+```
+3.引入安卓系统的“下拉刷新”组件
+
+在 Android Studio 左侧展开 Gradle Scripts，双击打开 build.gradle (Module :app)（对应硬盘路径 android/app/build.gradle）。
+拉到文件底部的 dependencies { ... } 代码块里，检查有没有下面这一行；没有就加上去
+
+```
+implementation "androidx.swiperefreshlayout:swiperefreshlayout:1.2.0"
+```
+4.MainActivity.java
+
+4.1带下拉刷新（适合普通网页、PT 站）
+```
+// 【【【 关键：复用到其他项目时改为对应包名 】】】
+package com.xxsky.csv;
+
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.LinearLayout;
+import android.widget.Toast;
+
+import androidx.activity.OnBackPressedCallback;
+import androidx.coordinatorlayout.widget.CoordinatorLayout;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
+
+import com.getcapacitor.BridgeActivity;
+
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class MainActivity extends BridgeActivity {
+
+    private WebView webView;
+    private SwipeRefreshLayout swipeRefreshLayout;
+    private View navBarSpacer;
+    private int lastTopInsetDp = 0;
+
+    @SuppressWarnings("deprecation")
+    private void setupTransparentStatusBar(Window window) {
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            window.setAttributes(lp);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+
+        window.setStatusBarColor(Color.TRANSPARENT);
+        WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
+        ctrl.show(WindowInsetsCompat.Type.statusBars());
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyLegacyBarColors(Window window, int navColor) {
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(navColor);
+    }
+
+    // 覆盖 Capacitor 内置 SystemBars / WebView 的 Insets 监听，阻止自动加顶边距和灰条
+    private void overrideCapacitorInsetsListeners(Window window, ViewGroup bridgeParent) {
+        View decor = window.getDecorView();
+        decor.setPadding(0, 0, 0, 0);
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (v, insets) -> {
+            if (v.getPaddingLeft() != 0 || v.getPaddingTop() != 0 || v.getPaddingRight() != 0 || v.getPaddingBottom() != 0) {
+                v.setPadding(0, 0, 0, 0);
+            }
+            return insets;
+        });
+
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            content.setFitsSystemWindows(false);
+            content.setPadding(0, 0, 0, 0);
+            ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
+                if (v.getPaddingLeft() != 0 || v.getPaddingTop() != 0 || v.getPaddingRight() != 0 || v.getPaddingBottom() != 0) {
+                    v.setPadding(0, 0, 0, 0);
+                }
+                return insets;
+            });
+        }
+
+        if (bridgeParent != null) {
+            bridgeParent.setFitsSystemWindows(false);
+            bridgeParent.setPadding(0, 0, 0, 0);
+            if (bridgeParent instanceof CoordinatorLayout coordinatorLayout) {
+                coordinatorLayout.setStatusBarBackground(null);
+            }
+            ViewCompat.setOnApplyWindowInsetsListener(bridgeParent, (v, insets) -> {
+                if (v.getPaddingLeft() != 0 || v.getPaddingTop() != 0 || v.getPaddingRight() != 0 || v.getPaddingBottom() != 0) {
+                    v.setPadding(0, 0, 0, 0);
+                }
+                return insets;
+            });
+        }
+
+        if (this.webView != null) {
+            this.webView.setFitsSystemWindows(false);
+            this.webView.setPadding(0, 0, 0, 0);
+            ViewCompat.setOnApplyWindowInsetsListener(this.webView, (v, insets) -> {
+                if (v.getPaddingLeft() != 0 || v.getPaddingTop() != 0 || v.getPaddingRight() != 0 || v.getPaddingBottom() != 0) {
+                    v.setPadding(0, 0, 0, 0);
+                }
+                ViewGroup.LayoutParams lp = v.getLayoutParams();
+                if (lp instanceof ViewGroup.MarginLayoutParams mlp) {
+                    if (mlp.leftMargin != 0 || mlp.topMargin != 0 || mlp.rightMargin != 0 || mlp.bottomMargin != 0) {
+                        mlp.setMargins(0, 0, 0, 0);
+                        v.setLayoutParams(mlp);
+                    }
+                }
+                return ViewCompat.onApplyWindowInsets(v, insets);
+            });
+        }
+    }
+
+    private void injectSafeAreaTopCss() {
+        if (this.webView != null && lastTopInsetDp > 0) {
+            String js = "document.documentElement.style.setProperty('--safe-area-inset-top','" + lastTopInsetDp + "px');";
+            this.webView.post(() -> {
+                if (this.webView != null) {
+                    this.webView.evaluateJavascript(js, null);
+                }
+            });
+        }
+    }
+
+    // 根据网页实际背景色自动同步底部导航栏颜色与系统栏图标深浅
+    private void applySystemBarColor(final String hex, final boolean isDark) {
+        runOnUiThread(() -> {
+            try {
+                int barColor = Color.parseColor(hex);
+                if (navBarSpacer != null) {
+                    navBarSpacer.setBackgroundColor(barColor);
+                }
+                Window window = getWindow();
+                window.getDecorView().setBackgroundColor(barColor);
+                applyLegacyBarColors(window, barColor);
+                WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
+                ctrl.setAppearanceLightStatusBars(!isDark);
+                ctrl.setAppearanceLightNavigationBars(!isDark);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        Window window = getWindow();
+        setupTransparentStatusBar(window);
+
+        this.webView = this.bridge.getWebView();
+
+        this.webView.addJavascriptInterface(new Object() {
+            @SuppressWarnings("unused")
+            @JavascriptInterface
+            public void setBar(String hex, boolean isDark) {
+                applySystemBarColor(hex, isDark);
+            }
+        }, "AndroidBar");
+
+        // --- 容器结构：[顶到屏幕最上沿的下拉刷新 WebView] + [底部导航栏同色条] ---
+        this.swipeRefreshLayout = new SwipeRefreshLayout(this);
+        final ViewGroup parent = (ViewGroup) this.webView.getParent();
+        if (parent != null) {
+            parent.removeView(this.webView);
+
+            this.swipeRefreshLayout.addView(this.webView, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+
+            LinearLayout rootLayout = new LinearLayout(this);
+            rootLayout.setOrientation(LinearLayout.VERTICAL);
+
+            rootLayout.addView(this.swipeRefreshLayout, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
+
+            this.navBarSpacer = new View(this);
+            this.navBarSpacer.setBackgroundColor(Color.parseColor("#101727"));
+            rootLayout.addView(this.navBarSpacer, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0));
+
+            parent.addView(rootLayout, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+
+            ViewCompat.setOnApplyWindowInsetsListener(rootLayout, (v, insets) -> {
+                Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+                Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+                Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+
+                int topPx = Math.max(sysBars.top, cutout.top);
+                if (topPx > 0) {
+                    lastTopInsetDp = Math.round(topPx / getResources().getDisplayMetrics().density);
+                    injectSafeAreaTopCss();
+                }
+
+                int bottomH = Math.max(sysBars.bottom, ime.bottom);
+                ViewGroup.LayoutParams botLp = navBarSpacer.getLayoutParams();
+                if (botLp.height != bottomH) {
+                    botLp.height = bottomH;
+                    navBarSpacer.setLayoutParams(botLp);
+                }
+
+                return new WindowInsetsCompat.Builder(insets)
+                        .setInsets(WindowInsetsCompat.Type.systemBars(), Insets.of(sysBars.left, topPx, sysBars.right, 0))
+                        .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+                        .build();
+            });
+        }
+
+        // 立即接管 + 延迟一帧再次接管，压过 Capacitor 异步挂载的 Insets 监听
+        overrideCapacitorInsetsListeners(window, parent);
+        window.getDecorView().post(() -> {
+            setupTransparentStatusBar(window);
+            overrideCapacitorInsetsListeners(window, parent);
+            ViewCompat.requestApplyInsets(window.getDecorView());
+        });
+
+        // 冷启动默认底色（网页加载完成后会自动按网页实际颜色覆盖）
+        applySystemBarColor("#101727", true);
+
+        this.swipeRefreshLayout.setOnRefreshListener(() -> webView.reload());
+
+        this.webView.getViewTreeObserver().addOnScrollChangedListener(() -> {
+            if (swipeRefreshLayout != null) {
+                swipeRefreshLayout.setEnabled(webView.getScrollY() == 0);
+            }
+        });
+
+        WebSettings webSettings = this.webView.getSettings();
+        webSettings.setJavaScriptCanOpenWindowsAutomatically(true);
+        webSettings.setUseWideViewPort(true);
+        webSettings.setLoadWithOverviewMode(true);
+        webSettings.setSupportZoom(true);
+        webSettings.setBuiltInZoomControls(true);
+        webSettings.setDisplayZoomControls(false);
+        webSettings.setDomStorageEnabled(true);
+        webSettings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+
+        this.webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                view.loadUrl(request.getUrl().toString());
+                return true;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (swipeRefreshLayout != null) {
+                    swipeRefreshLayout.setRefreshing(false);
+                }
+                injectSafeAreaTopCss();
+                view.evaluateJavascript(
+                        "(function() { " +
+                                "var style = document.createElement('style');" +
+                                "style.innerHTML = '* { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }';" +
+                                "document.head.appendChild(style);" +
+                                "document.oncontextmenu = null; " +
+                                "window.oncontextmenu = null; " +
+                                "document.onselectstart = null; " +
+                                "var parseColor = function(str) {" +
+                                "  if (!str) return null;" +
+                                "  str = str.trim();" +
+                                "  var h = str.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);" +
+                                "  if (h) {" +
+                                "    var x = h[1];" +
+                                "    if (x.length === 3) x = x[0] + x[0] + x[1] + x[1] + x[2] + x[2];" +
+                                "    return [parseInt(x.slice(0, 2), 16), parseInt(x.slice(2, 4), 16), parseInt(x.slice(4, 6), 16)];" +
+                                "  }" +
+                                "  var m = str.match(/^rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/i);" +
+                                "  if (m && !(m[4] !== undefined && parseFloat(m[4]) === 0)) {" +
+                                "    return [Math.round(+m[1]), Math.round(+m[2]), Math.round(+m[3])];" +
+                                "  }" +
+                                "  return null;" +
+                                "};" +
+                                "var syncBar = function() {" +
+                                "  var meta = document.querySelector('meta[name=\"theme-color\"]');" +
+                                "  var rgb = parseColor(meta && meta.content);" +
+                                "  if (!rgb && document.body) rgb = parseColor(getComputedStyle(document.body).backgroundColor);" +
+                                "  if (!rgb) rgb = parseColor(getComputedStyle(document.documentElement).backgroundColor);" +
+                                "  if (!rgb) rgb = [255, 255, 255];" +
+                                "  var hex = '#' + rgb.map(function(v) { return Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0'); }).join('');" +
+                                "  var isDark = (rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114) < 128;" +
+                                "  if (window.AndroidBar) window.AndroidBar.setBar(hex, isDark);" +
+                                "};" +
+                                "syncBar();" +
+                                "setTimeout(syncBar, 600);" +
+                                "if (!window.__barObs) {" +
+                                "  window.__barObs = new MutationObserver(syncBar);" +
+                                "  window.__barObs.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });" +
+                                "  var mEl = document.querySelector('meta[name=\"theme-color\"]');" +
+                                "  if (mEl) window.__barObs.observe(mEl, { attributes: true, attributeFilter: ['content'] });" +
+                                "}" +
+                                "})()", null);
+            }
+        });
+
+        this.webView.setLongClickable(true);
+        this.webView.setOnLongClickListener(v -> {
+            WebView.HitTestResult result = ((WebView) v).getHitTestResult();
+            int type = result.getType();
+            if (type == WebView.HitTestResult.SRC_ANCHOR_TYPE || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                final String url = result.getExtra();
+                if (url != null) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("链接操作")
+                            .setItems(new String[]{"复制链接地址"}, (dialog, which) -> {
+                                if (which == 0) {
+                                    ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                    if (clipboard != null) {
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Copied Link", url));
+                                        Toast.makeText(MainActivity.this, "✅ 链接已复制", Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                            }).show();
+                    return true;
+                }
+            } else if (type == WebView.HitTestResult.IMAGE_TYPE) {
+                final String url = result.getExtra();
+                if (url != null) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("图片操作")
+                            .setItems(new String[]{"复制图片地址"}, (dialog, which) -> {
+                                if (which == 0) {
+                                    ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                    if (clipboard != null) {
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Copied Image", url));
+                                        Toast.makeText(MainActivity.this, "✅ 图片地址已复制", Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                            }).show();
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        this.webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            String cookies = CookieManager.getInstance().getCookie(url);
+            if (cookies != null) {
+                request.addRequestHeader("cookie", cookies);
+            }
+            if (userAgent != null) {
+                request.addRequestHeader("User-Agent", userAgent);
+            }
+
+            String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+            if (contentDisposition != null) {
+                try {
+                    Matcher m1 = Pattern.compile("filename\\*\\s*=\\s*UTF-8''([^;]+)", Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
+                    Matcher m2 = Pattern.compile("filename\\s*=\\s*\"?([^\";]+)\"?", Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
+                    String enc = m1.find() ? m1.group(1) : (m2.find() ? m2.group(1) : null);
+                    if (enc != null) {
+                        fileName = Uri.decode(enc);
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            fileName = fileName.replaceAll("^\\[.*?][.\\s_-]*", "");
+            if (fileName.startsWith("download.php")) {
+                fileName = "PT_Torrent_" + System.currentTimeMillis() + ".torrent";
+            } else if (!fileName.endsWith(".torrent") && mimeType != null && mimeType.contains("torrent")) {
+                fileName = fileName + ".torrent";
+            }
+
+            request.setDescription("正在下载...");
+            request.setTitle(fileName);
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            if (dm != null) {
+                dm.enqueue(request);
+                Toast.makeText(getApplicationContext(), "开始下载: " + fileName, Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                    setEnabled(true);
+                }
+            }
+        });
+    }
+}
+```
+4.2无下拉刷新（适合内部滚动的影音库、自带刷新按钮的面板）
+```
+// 【【【 关键：复用到其他项目时改为对应包名 】】】
+package com.xxsky.csv;
+
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.LinearLayout;
+import android.widget.Toast;
+
+import androidx.activity.OnBackPressedCallback;
+import androidx.coordinatorlayout.widget.CoordinatorLayout;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+
+import com.getcapacitor.BridgeActivity;
+
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class MainActivity extends BridgeActivity {
+
+    private WebView webView;
+    private View navBarSpacer;
+    private int lastTopInsetDp = 0;
+
+    @SuppressWarnings("deprecation")
+    private void setupTransparentStatusBar(Window window) {
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            window.setAttributes(lp);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+
+        window.setStatusBarColor(Color.TRANSPARENT);
+        WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
+        ctrl.show(WindowInsetsCompat.Type.statusBars());
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyLegacyBarColors(Window window, int navColor) {
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(navColor);
+    }
+
+    // 覆盖 Capacitor 内置 SystemBars / WebView 的 Insets 监听，阻止自动加顶边距和灰条
+    private void overrideCapacitorInsetsListeners(Window window, ViewGroup bridgeParent) {
+        View decor = window.getDecorView();
+        decor.setPadding(0, 0, 0, 0);
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (v, insets) -> {
+            if (v.getPaddingLeft() != 0 || v.getPaddingTop() != 0 || v.getPaddingRight() != 0 || v.getPaddingBottom() != 0) {
+                v.setPadding(0, 0, 0, 0);
+            }
+            return insets;
+        });
+
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            content.setFitsSystemWindows(false);
+            content.setPadding(0, 0, 0, 0);
+            ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
+                if (v.getPaddingLeft() != 0 || v.getPaddingTop() != 0 || v.getPaddingRight() != 0 || v.getPaddingBottom() != 0) {
+                    v.setPadding(0, 0, 0, 0);
+                }
+                return insets;
+            });
+        }
+
+        if (bridgeParent != null) {
+            bridgeParent.setFitsSystemWindows(false);
+            bridgeParent.setPadding(0, 0, 0, 0);
+            if (bridgeParent instanceof CoordinatorLayout coordinatorLayout) {
+                coordinatorLayout.setStatusBarBackground(null);
+            }
+            ViewCompat.setOnApplyWindowInsetsListener(bridgeParent, (v, insets) -> {
+                if (v.getPaddingLeft() != 0 || v.getPaddingTop() != 0 || v.getPaddingRight() != 0 || v.getPaddingBottom() != 0) {
+                    v.setPadding(0, 0, 0, 0);
+                }
+                return insets;
+            });
+        }
+
+        if (this.webView != null) {
+            this.webView.setFitsSystemWindows(false);
+            this.webView.setPadding(0, 0, 0, 0);
+            ViewCompat.setOnApplyWindowInsetsListener(this.webView, (v, insets) -> {
+                if (v.getPaddingLeft() != 0 || v.getPaddingTop() != 0 || v.getPaddingRight() != 0 || v.getPaddingBottom() != 0) {
+                    v.setPadding(0, 0, 0, 0);
+                }
+                ViewGroup.LayoutParams lp = v.getLayoutParams();
+                if (lp instanceof ViewGroup.MarginLayoutParams mlp) {
+                    if (mlp.leftMargin != 0 || mlp.topMargin != 0 || mlp.rightMargin != 0 || mlp.bottomMargin != 0) {
+                        mlp.setMargins(0, 0, 0, 0);
+                        v.setLayoutParams(mlp);
+                    }
+                }
+                return ViewCompat.onApplyWindowInsets(v, insets);
+            });
+        }
+    }
+
+    private void injectSafeAreaTopCss() {
+        if (this.webView != null && lastTopInsetDp > 0) {
+            String js = "document.documentElement.style.setProperty('--safe-area-inset-top','" + lastTopInsetDp + "px');";
+            this.webView.post(() -> {
+                if (this.webView != null) {
+                    this.webView.evaluateJavascript(js, null);
+                }
+            });
+        }
+    }
+
+    // 根据网页实际背景色自动同步底部导航栏颜色与系统栏图标深浅
+    private void applySystemBarColor(final String hex, final boolean isDark) {
+        runOnUiThread(() -> {
+            try {
+                int barColor = Color.parseColor(hex);
+                if (navBarSpacer != null) {
+                    navBarSpacer.setBackgroundColor(barColor);
+                }
+                Window window = getWindow();
+                window.getDecorView().setBackgroundColor(barColor);
+                applyLegacyBarColors(window, barColor);
+                WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
+                ctrl.setAppearanceLightStatusBars(!isDark);
+                ctrl.setAppearanceLightNavigationBars(!isDark);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        Window window = getWindow();
+        setupTransparentStatusBar(window);
+
+        this.webView = this.bridge.getWebView();
+
+        this.webView.addJavascriptInterface(new Object() {
+            @SuppressWarnings("unused")
+            @JavascriptInterface
+            public void setBar(String hex, boolean isDark) {
+                applySystemBarColor(hex, isDark);
+            }
+        }, "AndroidBar");
+
+        // --- 容器结构：[顶到屏幕最上沿的 WebView] + [底部导航栏同色条] ---
+        final ViewGroup parent = (ViewGroup) this.webView.getParent();
+        if (parent != null) {
+            parent.removeView(this.webView);
+
+            LinearLayout rootLayout = new LinearLayout(this);
+            rootLayout.setOrientation(LinearLayout.VERTICAL);
+
+            rootLayout.addView(this.webView, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
+
+            this.navBarSpacer = new View(this);
+            this.navBarSpacer.setBackgroundColor(Color.parseColor("#101727"));
+            rootLayout.addView(this.navBarSpacer, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0));
+
+            parent.addView(rootLayout, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+
+            ViewCompat.setOnApplyWindowInsetsListener(rootLayout, (v, insets) -> {
+                Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+                Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+                Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+
+                int topPx = Math.max(sysBars.top, cutout.top);
+                if (topPx > 0) {
+                    lastTopInsetDp = Math.round(topPx / getResources().getDisplayMetrics().density);
+                    injectSafeAreaTopCss();
+                }
+
+                int bottomH = Math.max(sysBars.bottom, ime.bottom);
+                ViewGroup.LayoutParams botLp = navBarSpacer.getLayoutParams();
+                if (botLp.height != bottomH) {
+                    botLp.height = bottomH;
+                    navBarSpacer.setLayoutParams(botLp);
+                }
+
+                return new WindowInsetsCompat.Builder(insets)
+                        .setInsets(WindowInsetsCompat.Type.systemBars(), Insets.of(sysBars.left, topPx, sysBars.right, 0))
+                        .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+                        .build();
+            });
+        }
+
+        // 立即接管 + 延迟一帧再次接管，压过 Capacitor 异步挂载的 Insets 监听
+        overrideCapacitorInsetsListeners(window, parent);
+        window.getDecorView().post(() -> {
+            setupTransparentStatusBar(window);
+            overrideCapacitorInsetsListeners(window, parent);
+            ViewCompat.requestApplyInsets(window.getDecorView());
+        });
+
+        // 冷启动默认底色（网页加载完成后会自动按网页实际颜色覆盖）
+        applySystemBarColor("#101727", true);
+
+        WebSettings webSettings = this.webView.getSettings();
+        webSettings.setJavaScriptCanOpenWindowsAutomatically(true);
+        webSettings.setUseWideViewPort(true);
+        webSettings.setLoadWithOverviewMode(true);
+        webSettings.setSupportZoom(true);
+        webSettings.setBuiltInZoomControls(true);
+        webSettings.setDisplayZoomControls(false);
+        webSettings.setDomStorageEnabled(true);
+        webSettings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+
+        this.webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                view.loadUrl(request.getUrl().toString());
+                return true;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                injectSafeAreaTopCss();
+                view.evaluateJavascript(
+                        "(function() { " +
+                                "var style = document.createElement('style');" +
+                                "style.innerHTML = '* { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }';" +
+                                "document.head.appendChild(style);" +
+                                "document.oncontextmenu = null; " +
+                                "window.oncontextmenu = null; " +
+                                "document.onselectstart = null; " +
+                                "var parseColor = function(str) {" +
+                                "  if (!str) return null;" +
+                                "  str = str.trim();" +
+                                "  var h = str.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);" +
+                                "  if (h) {" +
+                                "    var x = h[1];" +
+                                "    if (x.length === 3) x = x[0] + x[0] + x[1] + x[1] + x[2] + x[2];" +
+                                "    return [parseInt(x.slice(0, 2), 16), parseInt(x.slice(2, 4), 16), parseInt(x.slice(4, 6), 16)];" +
+                                "  }" +
+                                "  var m = str.match(/^rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/i);" +
+                                "  if (m && !(m[4] !== undefined && parseFloat(m[4]) === 0)) {" +
+                                "    return [Math.round(+m[1]), Math.round(+m[2]), Math.round(+m[3])];" +
+                                "  }" +
+                                "  return null;" +
+                                "};" +
+                                "var syncBar = function() {" +
+                                "  var meta = document.querySelector('meta[name=\"theme-color\"]');" +
+                                "  var rgb = parseColor(meta && meta.content);" +
+                                "  if (!rgb && document.body) rgb = parseColor(getComputedStyle(document.body).backgroundColor);" +
+                                "  if (!rgb) rgb = parseColor(getComputedStyle(document.documentElement).backgroundColor);" +
+                                "  if (!rgb) rgb = [255, 255, 255];" +
+                                "  var hex = '#' + rgb.map(function(v) { return Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0'); }).join('');" +
+                                "  var isDark = (rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114) < 128;" +
+                                "  if (window.AndroidBar) window.AndroidBar.setBar(hex, isDark);" +
+                                "};" +
+                                "syncBar();" +
+                                "setTimeout(syncBar, 600);" +
+                                "if (!window.__barObs) {" +
+                                "  window.__barObs = new MutationObserver(syncBar);" +
+                                "  window.__barObs.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });" +
+                                "  var mEl = document.querySelector('meta[name=\"theme-color\"]');" +
+                                "  if (mEl) window.__barObs.observe(mEl, { attributes: true, attributeFilter: ['content'] });" +
+                                "}" +
+                                "})()", null);
+            }
+        });
+
+        this.webView.setLongClickable(true);
+        this.webView.setOnLongClickListener(v -> {
+            WebView.HitTestResult result = ((WebView) v).getHitTestResult();
+            int type = result.getType();
+            if (type == WebView.HitTestResult.SRC_ANCHOR_TYPE || type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                final String url = result.getExtra();
+                if (url != null) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("链接操作")
+                            .setItems(new String[]{"复制链接地址"}, (dialog, which) -> {
+                                if (which == 0) {
+                                    ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                    if (clipboard != null) {
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Copied Link", url));
+                                        Toast.makeText(MainActivity.this, "✅ 链接已复制", Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                            }).show();
+                    return true;
+                }
+            } else if (type == WebView.HitTestResult.IMAGE_TYPE) {
+                final String url = result.getExtra();
+                if (url != null) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("图片操作")
+                            .setItems(new String[]{"复制图片地址"}, (dialog, which) -> {
+                                if (which == 0) {
+                                    ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                                    if (clipboard != null) {
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Copied Image", url));
+                                        Toast.makeText(MainActivity.this, "✅ 图片地址已复制", Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                            }).show();
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        this.webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            String cookies = CookieManager.getInstance().getCookie(url);
+            if (cookies != null) {
+                request.addRequestHeader("cookie", cookies);
+            }
+            if (userAgent != null) {
+                request.addRequestHeader("User-Agent", userAgent);
+            }
+
+            String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+            if (contentDisposition != null) {
+                try {
+                    Matcher m1 = Pattern.compile("filename\\*\\s*=\\s*UTF-8''([^;]+)", Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
+                    Matcher m2 = Pattern.compile("filename\\s*=\\s*\"?([^\";]+)\"?", Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
+                    String enc = m1.find() ? m1.group(1) : (m2.find() ? m2.group(1) : null);
+                    if (enc != null) {
+                        fileName = Uri.decode(enc);
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            fileName = fileName.replaceAll("^\\[.*?][.\\s_-]*", "");
+            if (fileName.startsWith("download.php")) {
+                fileName = "PT_Torrent_" + System.currentTimeMillis() + ".torrent";
+            } else if (!fileName.endsWith(".torrent") && mimeType != null && mimeType.contains("torrent")) {
+                fileName = fileName + ".torrent";
+            }
+
+            request.setDescription("正在下载...");
+            request.setTitle(fileName);
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            if (dm != null) {
+                dm.enqueue(request);
+                Toast.makeText(getApplicationContext(), "开始下载: " + fileName, Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                    setEnabled(true);
+                }
+            }
+        });
+    }
+}
+```
+以后复用到其他网页项目时的 3 处配套提醒
+* 第 1 行包名： 按新项目的 appId 修改 package com.xxsky.csv;。
+* capacitor.config.json： 保留 android.adjustMarginsForEdgeToEdge: "disable" 和 plugins.SystemBars.insetsHandling: "disable"，只替换 appId、appName 和 server.url。
+* 冷启动底色： 如果新封装的是白底网站，顺手把 styles.xml 里的 <color name="app_dark_bg">#101727</color> 和 MainActivity.java 里的两处 #101727 改成 #FFFFFF（冷启动 applySystemBarColor("#FFFFFF", false)），防止打开瞬间闪黑。
